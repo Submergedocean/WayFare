@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Environment files (secrets). .env.example is the template that IS shared.
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Uploaded files: identity documents (CNIC, driving licence) must never be committed, whatever their file type.
+# Only the placeholder demo files (sample-*) and .gitkeep are shared.
+server/uploads/**
+!server/uploads/**/
+!server/uploads/**/.gitkeep
+!server/uploads/kyc/sample-*
+
+# Local data: these files hold password hashes, phone numbers and CNIC numbers of whoever used the app.
+# They are recreated with the demo data by `npm run seed`, so a fresh clone needs that command once.
+server/db/data/*.json
+server/db/data/*.tmp.*
+
+# Kept locally, not shared in the repository:
+# AI assistant guide and settings, internal review/learning docs, and design prototypes.
+CLAUDE.md
+.claude/
+docs/
+design-preview/

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="4.4 0 45.8 39.9" role="img" aria-label="WayFare">
+  <!-- WayFare mark: a slanted motorway-green "W" drawn as a route, from a round start stop up a long final leg to a lane-yellow destination -->
+  <path d="M10.06 18.00 L13.71 37.00 L23.00 24.00 L27.71 37.00 L44.17 6.00" fill="none" stroke="#0F5A3A" stroke-width="4.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="10.06" cy="18.00" r="3.75" fill="#fff" stroke="#0F5A3A" stroke-width="2.6"/>
+  <circle cx="44.17" cy="6.00" r="5.4" fill="#E0A800"/>
+  <circle cx="44.17" cy="6.00" r="1.9" fill="#fff"/>
+</svg>

@@ -1,0 +1,251 @@
+const express = require('express');
+const db = require('../db');
+const { authenticate, requireVerifiedKYC } = require('../middleware/auth');
+const BookingEngine = require('../services/bookingEngine');
+const rateLimiter = require('../middleware/rateLimiter');
+const crypto = require('crypto');
+const { todayInKarachi } = require('../services/dates');
+
+const PAYMENT_METHODS = ['jazzcash', 'easypaisa', 'card'];
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f<>]/;
+
+// Returns an error message for invalid optional booking fields, or null
+function validateBookingExtras({ pickup_location, dropoff_location, special_requests, payment_method, account_last4 }) {
+  if (!PAYMENT_METHODS.includes(payment_method)) {
+    return `payment_method must be one of: ${PAYMENT_METHODS.join(', ')}.`;
+  }
+  if (typeof account_last4 !== 'string' || !/^\d{4}$/.test(account_last4)) {
+    return 'account_last4 must be the last 4 digits of the wallet number or card.';
+  }
+  for (const [label, value, max] of [['Pickup location', pickup_location, 150], ['Drop-off location', dropoff_location, 150]]) {
+    if (value === undefined || value === '') continue;
+    if (typeof value !== 'string' || value.length > max || UNSAFE_TEXT.test(value)) {
+      return `${label} must be text of at most ${max} characters without < or >.`;
+    }
+  }
+  if (special_requests !== undefined && (typeof special_requests !== 'string' || special_requests.length > 500)) {
+    return 'Special requests must be text of at most 500 characters.';
+  }
+  return null;
+}
+
+const router = express.Router();
+
+// Stops reservation spamming (each booking blocks a car and sends email + SMS)
+const bookingLimiter = rateLimiter({
+  name: 'bookings-create',
+  windowMs: 60 * 1000,
+  max: 10,
+  message: 'Too many booking attempts. Please wait a minute before trying again.'
+});
+
+/**
+ * POST /api/bookings
+ * Creates booking with atomic overlap check and simulated payment
+ */
+router.post('/', bookingLimiter, authenticate, requireVerifiedKYC, async (req, res) => {
+  try {
+    const { car_id, start_date, end_date, pickup_location, dropoff_location, special_requests, payment_method, account_last4 } = req.body || {};
+
+    if (typeof car_id !== 'string' || typeof start_date !== 'string' || typeof end_date !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'car_id, start_date, and end_date are required.'
+      });
+    }
+
+    const inputError = validateBookingExtras({ pickup_location, dropoff_location, special_requests, payment_method, account_last4 });
+    if (inputError) {
+      return res.status(400).json({ success: false, message: inputError });
+    }
+
+    const result = await BookingEngine.createBooking({
+      carId: car_id,
+      customerId: req.user.id,
+      startDate: start_date,
+      endDate: end_date,
+      pickupLocation: pickup_location,
+      dropoffLocation: dropoff_location,
+      specialRequests: special_requests
+    });
+
+    // Record payment ledger transaction (simulated gateway: nothing is actually charged)
+    const txPrefix = payment_method === 'jazzcash' ? 'JC' : payment_method === 'easypaisa' ? 'EP' : 'TX';
+    const txRef = `${txPrefix}-${crypto.randomInt(100000000, 1000000000)}`;
+
+    const payment = db.payments.create({
+      booking_id: result.booking.id,
+      amount: result.breakdown.rentalTotal,
+      deposit_amount: result.breakdown.refundableDeposit,
+      payment_method,
+      account_or_card_last4: account_last4,
+      transaction_reference: txRef,
+      status: 'completed'
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Booking confirmed and payment processed successfully!',
+      booking: result.booking,
+      car: result.car,
+      breakdown: result.breakdown,
+      payment: {
+        id: payment.id,
+        method: payment.payment_method,
+        transaction_reference: payment.transaction_reference,
+        amount: payment.amount,
+        deposit_amount: payment.deposit_amount,
+        status: payment.status
+      }
+    });
+  } catch (err) {
+    // Client errors (bad dates, 409 double-booking conflicts) are expected outcomes, not server faults
+    if (err.status && err.status < 500) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
+    console.error('Booking creation error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to create booking.' });
+  }
+});
+
+/**
+ * GET /api/bookings/my
+ * Returns all bookings for the authenticated user
+ */
+router.get('/my', authenticate, (req, res) => {
+  try {
+    const bookings = db.bookings.list({ customer_id: req.user.id });
+    const carsById = new Map(db.cars.list({ includeArchived: true }).map(c => [c.id, c]));
+    const myIds = new Set(bookings.map(b => b.id));
+    const paymentsByBooking = new Map();
+    for (const p of db.payments.list()) {
+      if (!myIds.has(p.booking_id)) continue;
+      if (!paymentsByBooking.has(p.booking_id)) paymentsByBooking.set(p.booking_id, []);
+      paymentsByBooking.get(p.booking_id).push(p);
+    }
+
+    // Attach car details to each booking
+    const enriched = bookings.map(b => {
+      const car = carsById.get(b.car_id);
+      const payments = paymentsByBooking.get(b.id) || [];
+      return {
+        ...b,
+        car: car ? {
+          title: car.title,
+          category: car.category,
+          plate_number: car.plate_number,
+          image_url: car.image_url,
+          location_area: car.location_area
+        } : null,
+        payments
+      };
+    });
+
+    return res.json({
+      success: true,
+      count: enriched.length,
+      bookings: enriched
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to retrieve bookings.' });
+  }
+});
+
+/**
+ * GET /api/bookings/:id
+ */
+router.get('/:id', authenticate, (req, res) => {
+  try {
+    const booking = db.bookings.findById(req.params.id);
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' });
+    }
+
+    // Access check: only booking customer, car owner, or admin can inspect
+    const car = db.cars.findById(booking.car_id);
+    const isOwner = car && car.owner_id === req.user.id;
+    const isCustomer = booking.customer_id === req.user.id;
+    const isAdmin = req.user.role === 'admin';
+
+    if (!isCustomer && !isOwner && !isAdmin) {
+      return res.status(403).json({ success: false, message: 'Forbidden. You do not have permission to view this booking.' });
+    }
+
+    const payments = db.payments.findByBookingId(booking.id);
+    const customer = db.users.findById(booking.customer_id);
+
+    return res.json({
+      success: true,
+      booking: {
+        ...booking,
+        customer_name: customer ? customer.name : 'Unknown',
+        customer_phone: customer ? customer.phone : 'Unknown',
+        car,
+        payments
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to fetch booking.' });
+  }
+});
+
+/**
+ * POST /api/bookings/:id/cancel
+ * Customers may cancel a confirmed booking up to the day before pickup (Karachi time).
+ * Admins may also cancel trips that have started, e.g. to resolve a dispute.
+ */
+router.post('/:id/cancel', authenticate, (req, res) => {
+  try {
+    const booking = db.bookings.findById(req.params.id);
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' });
+    }
+
+    const isAdmin = req.user.role === 'admin';
+    if (booking.customer_id !== req.user.id && !isAdmin) {
+      return res.status(403).json({ success: false, message: 'You can only cancel your own bookings.' });
+    }
+
+    if (!['confirmed', 'pending_payment', 'active'].includes(booking.status)) {
+      return res.status(400).json({ success: false, message: `Cannot cancel a booking with status '${booking.status}'.` });
+    }
+
+    // Once the pickup day has arrived (or the trip is active) only an admin can cancel
+    const tripStarted = booking.status === 'active' || booking.start_date <= todayInKarachi();
+    if (tripStarted && !isAdmin) {
+      return res.status(400).json({
+        success: false,
+        message: 'This booking can no longer be cancelled online because the pickup day has arrived. Please contact WayFare support.'
+      });
+    }
+
+    const wasPaid = booking.payment_status === 'paid';
+    const now = new Date().toISOString();
+
+    const updated = db.bookings.update(booking.id, {
+      status: 'cancelled',
+      payment_status: wasPaid ? 'refunded' : booking.payment_status,
+      ...(wasPaid ? { deposit_status: 'refunded', deposit_refunded_at: now } : {}),
+      cancelled_at: now,
+      cancelled_by: req.user.id
+    });
+
+    // Keep the payment ledger consistent with the booking
+    if (wasPaid) {
+      db.payments.updateByBookingId(booking.id, { status: 'refunded', refunded_at: now, deposit_status: 'refunded', deposit_refunded_at: now });
+    }
+
+    return res.json({
+      success: true,
+      message: wasPaid
+        ? 'Booking cancelled. Rental fee and security deposit marked for refund.'
+        : 'Booking cancelled.',
+      booking: updated
+    });
+  } catch (err) {
+    console.error('Booking cancellation error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to cancel booking.' });
+  }
+});
+
+module.exports = router;

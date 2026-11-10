@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WayFare - Car Rental in Karachi</title>
+  <meta name="description" content="WayFare: rent verified cars across Karachi with online ID verification, transparent deposits and real-time availability.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&family=Plus+Jakarta+Sans:ital,wght@1,800&display=swap" rel="stylesheet">
+  <link rel="icon" type="image/svg+xml" href="/assets/images/wayfare-mark.svg">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <!-- Demo persona switcher: only shown when the server runs with DEMO_MODE on -->
+  <aside class="persona-bar" id="persona-bar" hidden>
+    <div class="persona-container">
+      <span class="persona-brand-text">Demo mode</span>
+      <div class="persona-actions">
+        <span class="persona-label">Try as</span>
+        <button type="button" class="btn-persona" data-role="customer">Customer</button>
+        <button type="button" class="btn-persona" data-role="owner">Fleet owner</button>
+        <button type="button" class="btn-persona" data-role="admin">Admin</button>
+      </div>
+    </div>
+  </aside>
+
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <a href="#/explore" class="brand-link" aria-label="WayFare home">
+          <img class="brand-logo" src="/assets/images/wayfare-mark.svg" alt="" width="42" height="36">
+          <span class="brand-text">
+            <span class="brand-title">Way<span class="brand-accent">Fare</span></span>
+            <span class="brand-lane"></span>
+            <span class="brand-badge">Car rental · Karachi</span>
+          </span>
+        </a>
+      </div>
+
+      <nav class="nav-links" aria-label="Main">
+        <a class="nav-tab" href="#/explore" data-route="explore">Browse cars</a>
+        <a class="nav-tab" href="#/bookings" data-route="bookings" id="nav-bookings-tab">My bookings</a>
+        <a class="nav-tab" href="#/owner" data-route="owner" id="nav-owner-tab" hidden>Owner hub</a>
+        <a class="nav-tab" href="#/admin" data-route="admin" id="nav-admin-tab" hidden>Admin</a>
+      </nav>
+
+      <div class="header-user" id="header-user-container">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-auth-modal" hidden>Sign in</button>
+
+        <div class="notif-wrapper" id="notif-wrapper" hidden>
+          <button type="button" class="notif-bell" id="btn-notifications" aria-label="Notifications" aria-expanded="false">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span class="notif-count" id="notif-count" hidden>0</span>
+          </button>
+          <div class="notif-panel" id="notif-panel" hidden>
+            <div class="notif-panel-header">Notifications</div>
+            <div class="notif-list" id="notif-list"></div>
+          </div>
+        </div>
+
+        <div class="user-pill" id="user-pill" hidden>
+          <div class="user-avatar" id="user-avatar"></div>
+          <div class="user-meta">
+            <span class="user-name" id="user-display-name"></span>
+            <span class="user-role-badge" id="user-display-role"></span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-logout" hidden>Log out</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Hero + search: Browse Fleet only. The search is styled as an overhead motorway sign. -->
+  <section class="hero-banner" id="hero-banner">
+    <div class="hero-content">
+      <h1 class="hero-title">Rent a verified car in Karachi</h1>
+      <p class="hero-subtitle">Verify your CNIC and licence once, book online, and see the refundable deposit up front.</p>
+
+      <form class="road-sign" id="search-form" novalidate>
+        <div class="road-sign-inner">
+          <div class="sign-field">
+            <label for="filter-pickup-area">Pick up at</label>
+            <select id="filter-pickup-area">
+              <option value="All">Any hub</option>
+            </select>
+          </div>
+          <span class="sign-arrow" aria-hidden="true">→</span>
+          <div class="sign-field">
+            <label for="filter-return-area">Return at</label>
+            <select id="filter-return-area">
+              <option value="">Same as pickup</option>
+            </select>
+          </div>
+          <div class="sign-field sign-dates">
+            <span class="sign-label" id="sign-dates-label">Dates</span>
+            <div class="sign-date-pair" role="group" aria-labelledby="sign-dates-label">
+              <input type="date" id="filter-start-date" aria-label="Pickup date">
+              <span aria-hidden="true">–</span>
+              <input type="date" id="filter-end-date" aria-label="Return date">
+            </div>
+          </div>
+          <button type="submit" class="sign-button" id="btn-apply-search">Find cars</button>
+        </div>
+      </form>
+      <p class="form-error search-error" id="search-error" role="alert" hidden></p>
+      <div class="lane-line" aria-hidden="true"></div>
+    </div>
+  </section>
+
+  <main class="main-layout">
+    <!-- BROWSE FLEET -->
+    <section id="tab-explore" class="tab-pane" data-route-pane="explore">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Available cars</h2>
+          <p class="section-desc" id="fleet-count-desc">Loading…</p>
+        </div>
+        <div class="filter-pills" role="group" aria-label="Vehicle class">
+          <button type="button" class="pill active" data-filter-cat="All">All cars</button>
+          <button type="button" class="pill" data-filter-cat="Hatchback">Hatchbacks</button>
+          <button type="button" class="pill" data-filter-cat="Sedan">Sedans</button>
+          <button type="button" class="pill" data-filter-cat="SUV">SUVs</button>
+          <button type="button" class="pill" data-filter-cat="Luxury">Executive</button>
+        </div>
+      </div>
+      <div class="cars-grid" id="cars-grid-container">
+        <div class="empty-state">Loading fleet…</div>
+      </div>
+    </section>
+
+    <!-- MY BOOKINGS & ID -->
+    <section id="tab-bookings" class="tab-pane" data-route-pane="bookings">
+      <div class="dashboard-two-col">
+        <div class="kyc-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Identity verification</h3>
+              <p class="card-subtitle">CNIC and driving licence, checked once by WayFare</p>
+            </div>
+          </div>
+          <div class="kyc-body" id="kyc-body-content"></div>
+        </div>
+
+        <div class="bookings-card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">My bookings</h3>
+              <p class="card-subtitle">Trip status, deposit and receipts</p>
+            </div>
+          </div>
+          <div class="bookings-list" id="my-bookings-container"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- OWNER HUB -->
+    <section id="tab-owner" class="tab-pane" data-route-pane="owner">
+      <div class="notice-banner" id="owner-approval-banner" hidden>
+        <strong id="owner-approval-title">Fleet partner application pending</strong>
+        <p id="owner-approval-text">An admin needs to approve your fleet partner account before you can list vehicles or log services.</p>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <span class="stat-label">Earned revenue</span>
+          <span class="stat-value" id="owner-stat-revenue">PKR 0</span>
+          <span class="stat-sub" id="owner-stat-revenue-sub">Trips started or completed</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Upcoming bookings</span>
+          <span class="stat-value" id="owner-stat-upcoming">PKR 0</span>
+          <span class="stat-sub" id="owner-stat-upcoming-sub">0 confirmed trips</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Fleet</span>
+          <span class="stat-value" id="owner-stat-vehicles">0 cars</span>
+          <span class="stat-sub" id="owner-stat-available">0 available</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Utilization (30 days)</span>
+          <span class="stat-value" id="owner-stat-utilization">0%</span>
+          <span class="stat-sub">Share of car-days booked</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Net profit</span>
+          <span class="stat-value" id="owner-stat-profit">PKR 0</span>
+          <span class="stat-sub" id="owner-stat-maintenance">PKR 0 spent on servicing</span>
+        </div>
+      </div>
+
+      <div class="table-action-header">
+        <h3 class="section-title" id="owner-vehicles-title">My vehicles</h3>
+        <button type="button" class="btn btn-primary" id="btn-open-add-car-modal">+ Add vehicle</button>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr><th>Vehicle</th><th>Plate</th><th>Class</th><th>Daily rate</th><th>Hub</th><th>Status</th><th>Trips</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="owner-cars-table-body"></tbody>
+        </table>
+      </div>
+
+      <div class="table-action-header table-gap">
+        <h3 class="section-title">Bookings</h3>
+        <span class="section-desc" id="owner-bookings-count"></span>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr><th>Reference</th><th>Vehicle</th><th>Customer</th><th>Dates</th><th>Rental</th><th>Status</th></tr>
+          </thead>
+          <tbody id="owner-bookings-table-body"></tbody>
+        </table>
+      </div>
+
+      <div class="table-action-header table-gap">
+        <h3 class="section-title">Service log</h3>
+        <button type="button" class="btn btn-secondary" id="btn-open-add-maint-modal">+ Log service</button>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr><th>Vehicle</th><th>Service</th><th>Cost</th><th>Date</th><th>Notes</th></tr>
+          </thead>
+          <tbody id="owner-maintenance-table-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ADMIN CONSOLE -->
+    <section id="tab-admin" class="tab-pane" data-route-pane="admin">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <span class="stat-label">Earned volume</span>
+          <span class="stat-value" id="admin-stat-volume">PKR 0</span>
+          <span class="stat-sub" id="admin-stat-volume-sub">Trips started or completed</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Users</span>
+          <span class="stat-value" id="admin-stat-users">0</span>
+          <span class="stat-sub" id="admin-stat-user-breakdown"></span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">On the road now</span>
+          <span class="stat-value" id="admin-stat-active-trips">0</span>
+          <span class="stat-sub" id="admin-stat-upcoming-trips">0 upcoming trips</span>
+        </div>
+        <div class="stat-card warning">
+          <span class="stat-label">Waiting for review</span>
+          <span class="stat-value" id="admin-stat-kyc-pending">0</span>
+          <span class="stat-sub" id="admin-stat-review-sub">ID checks and partner applications</span>
+        </div>
+      </div>
+
+      <div class="table-action-header">
+        <h3 class="section-title">Fleet partner applications</h3>
+        <span class="badge" id="owner-applications-badge"></span>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr><th>Applicant</th><th>Phone</th><th>ID check</th><th>Applied</th><th>Decision</th></tr>
+          </thead>
+          <tbody id="admin-owner-applications-body"></tbody>
+        </table>
+      </div>
+
+      <div class="table-action-header table-gap">
+        <h3 class="section-title">ID verification queue</h3>
+        <span class="badge" id="kyc-queue-badge"></span>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr><th>Applicant</th><th>CNIC</th><th>Driving licence</th><th>Submitted</th><th></th></tr>
+          </thead>
+          <tbody id="admin-kyc-table-body"></tbody>
+        </table>
+      </div>
+
+      <div class="table-action-header table-gap">
+        <div>
+          <h3 class="section-title">Notification log</h3>
+          <p class="section-desc">Emails and SMS the platform would send. Stored locally; nothing is actually sent.</p>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="data-table">
+          <thead>
+            <tr><th>Channel</th><th>Recipient</th><th>Subject</th><th>Sent</th></tr>
+          </thead>
+          <tbody id="admin-notifications-table-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============================== MODALS ============================== -->
+
+  <div class="modal-overlay" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="auth-modal-title">Sign in to WayFare</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="auth-switch" role="tablist">
+          <button type="button" class="pill active" data-auth-view="login" role="tab">Sign in</button>
+          <button type="button" class="pill" data-auth-view="register" role="tab">Create account</button>
+        </div>
+
+        <form id="form-login" class="form-grid">
+          <div class="form-group">
+            <label for="login-email">Email</label>
+            <input type="email" id="login-email" autocomplete="email" required>
+          </div>
+          <div class="form-group">
+            <label for="login-password">Password</label>
+            <input type="password" id="login-password" autocomplete="current-password" required>
+          </div>
+          <div class="modal-actions">
+            <button type="submit" class="btn btn-primary" id="btn-submit-login">Sign in</button>
+          </div>
+        </form>
+
+        <form id="form-register" class="form-grid" hidden>
+          <div class="form-group">
+            <label for="register-name">Full name</label>
+            <input type="text" id="register-name" autocomplete="name" minlength="2" maxlength="100" required>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="register-email">Email</label>
+              <input type="email" id="register-email" autocomplete="email" required>
+            </div>
+            <div class="form-group">
+              <label for="register-phone">Mobile number</label>
+              <input type="tel" id="register-phone" autocomplete="tel" placeholder="+92 300 1234567" required>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="register-password">Password</label>
+            <input type="password" id="register-password" autocomplete="new-password" minlength="8" maxlength="128" required>
+            <small class="form-hint">At least 8 characters.</small>
+          </div>
+          <div class="form-group">
+            <label for="register-role">I want to</label>
+            <select id="register-role">
+              <option value="customer">Rent cars</option>
+              <option value="owner">List my fleet (needs admin approval)</option>
+            </select>
+          </div>
+          <div class="modal-actions">
+            <button type="submit" class="btn btn-primary" id="btn-submit-register">Create account</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="booking-modal" role="dialog" aria-modal="true" aria-labelledby="booking-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="booking-modal-title">Reserve</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body" id="booking-modal-body"></div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="receipt-modal" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="receipt-modal-title">Booking receipt</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="receipt-body" class="receipt"></div>
+        <div class="modal-actions no-print">
+          <button type="button" class="btn btn-secondary" data-close-modal>Close</button>
+          <button type="button" class="btn btn-primary" id="btn-print-receipt">Print / save as PDF</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="kyc-upload-modal" role="dialog" aria-modal="true" aria-labelledby="kyc-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="kyc-modal-title">Verify your identity</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="form-kyc-upload" class="form-grid">
+          <div class="form-group">
+            <label for="kyc-cnic-input">CNIC number</label>
+            <input type="text" id="kyc-cnic-input" placeholder="42101-1234567-1" inputmode="numeric" autocomplete="off" required>
+            <small class="form-hint">13 digits, with or without dashes.</small>
+          </div>
+          <div class="form-group">
+            <label for="kyc-license-input">Driving licence number</label>
+            <input type="text" id="kyc-license-input" placeholder="e.g. DL-KHI-82910" maxlength="30" autocomplete="off" required>
+          </div>
+          <div class="form-group">
+            <label for="kyc-front-file">CNIC front</label>
+            <input type="file" id="kyc-front-file" accept=".jpg,.jpeg,.png,.webp,.pdf" required>
+          </div>
+          <div class="form-group">
+            <label for="kyc-back-file">CNIC back</label>
+            <input type="file" id="kyc-back-file" accept=".jpg,.jpeg,.png,.webp,.pdf" required>
+          </div>
+          <div class="form-group">
+            <label for="kyc-license-file">Driving licence</label>
+            <input type="file" id="kyc-license-file" accept=".jpg,.jpeg,.png,.webp,.pdf" required>
+            <small class="form-hint">JPG, PNG, WEBP or PDF, up to 5 MB each. Make sure all text is readable.</small>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-submit-kyc">Submit for review</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="car-modal" role="dialog" aria-modal="true" aria-labelledby="car-modal-title">
+    <div class="modal-container modal-lg">
+      <div class="modal-header">
+        <h3 class="modal-title" id="car-modal-title">Add vehicle</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="form-car" class="form-grid" novalidate>
+          <div class="form-group">
+            <label for="car-title">Listing title</label>
+            <input type="text" id="car-title" placeholder="e.g. Toyota Corolla Altis Grande 1.8" maxlength="100" required>
+          </div>
+          <div class="form-row form-row-3">
+            <div class="form-group">
+              <label for="car-make">Make</label>
+              <input type="text" id="car-make" placeholder="e.g. Toyota" maxlength="50" required>
+            </div>
+            <div class="form-group">
+              <label for="car-model">Model</label>
+              <input type="text" id="car-model" placeholder="e.g. Corolla" maxlength="50" required>
+            </div>
+            <div class="form-group">
+              <label for="car-year">Year</label>
+              <input type="number" id="car-year" placeholder="e.g. 2023" min="1990" required>
+            </div>
+          </div>
+          <div class="form-row form-row-3">
+            <div class="form-group">
+              <label for="car-category">Class</label>
+              <select id="car-category">
+                <option value="Sedan">Sedan</option>
+                <option value="SUV">SUV</option>
+                <option value="Hatchback">Hatchback</option>
+                <option value="Luxury">Executive / luxury</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="car-transmission">Transmission</label>
+              <select id="car-transmission">
+                <option value="Automatic">Automatic</option>
+                <option value="Manual">Manual</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="car-fuel">Fuel</label>
+              <select id="car-fuel">
+                <option value="Petrol">Petrol</option>
+                <option value="Diesel">Diesel</option>
+                <option value="Hybrid">Hybrid</option>
+                <option value="Electric">Electric</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row form-row-3">
+            <div class="form-group">
+              <label for="car-seats">Seats</label>
+              <input type="number" id="car-seats" min="2" max="15" placeholder="e.g. 5" required>
+            </div>
+            <div class="form-group">
+              <label for="car-luggage">Large bags</label>
+              <input type="number" id="car-luggage" min="0" max="10" placeholder="e.g. 2" required>
+            </div>
+            <div class="form-group">
+              <label for="car-plate">Plate number</label>
+              <input type="text" id="car-plate" placeholder="e.g. BFB-902" maxlength="20" required>
+            </div>
+          </div>
+          <div class="form-row form-row-3">
+            <div class="form-group">
+              <label for="car-daily-rate">Daily rate (PKR)</label>
+              <input type="number" id="car-daily-rate" min="500" placeholder="e.g. 9500" required>
+            </div>
+            <div class="form-group">
+              <label for="car-security-deposit">Refundable deposit (PKR)</label>
+              <input type="number" id="car-security-deposit" min="1000" placeholder="e.g. 20000" required>
+            </div>
+            <div class="form-group">
+              <label for="car-mileage">Free km per day</label>
+              <input type="number" id="car-mileage" min="50" max="2000" placeholder="e.g. 150" required>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="car-excess">Extra km rate (PKR/km)</label>
+              <input type="number" id="car-excess" min="1" placeholder="e.g. 30" required>
+            </div>
+            <div class="form-group">
+              <label for="car-location">Pickup hub</label>
+              <input type="text" id="car-location" placeholder="e.g. DHA Phase 6, Karachi" maxlength="100" required>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="car-image-url">Photo URL (optional)</label>
+            <input type="url" id="car-image-url" placeholder="https://… (a photo of this exact car)">
+            <small class="form-hint">Must start with https://. Leave empty to use a generic placeholder photo.</small>
+          </div>
+          <div class="form-group">
+            <label for="car-features-input">Features (optional, comma separated)</label>
+            <input type="text" id="car-features-input" placeholder="e.g. Dual AC, GPS tracker, Android Auto">
+          </div>
+          <p class="form-error" id="car-form-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-submit-car">Publish vehicle</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="add-maint-modal" role="dialog" aria-modal="true" aria-labelledby="maint-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="maint-modal-title">Log a service or repair</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="form-add-maint" class="form-grid">
+          <div class="form-group">
+            <label for="maint-car-select">Vehicle</label>
+            <select id="maint-car-select" required></select>
+          </div>
+          <div class="form-group">
+            <label for="maint-service-type">Service</label>
+            <input type="text" id="maint-service-type" placeholder="e.g. 10,000 km oil and filter change" maxlength="150" required>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="maint-cost">Cost (PKR)</label>
+              <input type="number" id="maint-cost" min="1" placeholder="e.g. 12000" required>
+            </div>
+            <div class="form-group">
+              <label for="maint-date">Date</label>
+              <input type="date" id="maint-date" required>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="maint-notes">Notes (optional)</label>
+            <textarea id="maint-notes" rows="3" maxlength="1000" placeholder="Workshop, parts replaced, invoice number…"></textarea>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary">Save record</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="admin-doc-viewer-modal" role="dialog" aria-modal="true" aria-labelledby="admin-doc-modal-title">
+    <div class="modal-container modal-lg">
+      <div class="modal-header">
+        <h3 class="modal-title" id="admin-doc-modal-title">Review identity documents</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body" id="admin-doc-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- ============================== AI ASSISTANT ============================== -->
+  <div class="ai-widget" id="ai-chat-widget">
+    <div class="ai-chat-window" id="ai-chat-window" role="dialog" aria-label="WayFare assistant">
+      <div class="ai-chat-header">
+        <div class="ai-chat-title-group">
+          <div class="ai-status-dot"></div>
+          <div>
+            <h4 class="ai-chat-title">WayFare assistant</h4>
+            <span class="ai-chat-engine">Answers from the live fleet, in English or Roman Urdu</span>
+          </div>
+        </div>
+        <button type="button" class="ai-chat-minimize" id="btn-minimize-ai" aria-label="Close assistant">&times;</button>
+      </div>
+
+      <div class="ai-suggestion-chips">
+        <button type="button" class="chip-prompt" data-prompt="Cheapest car under 6000 for 3 days">Cheapest car</button>
+        <button type="button" class="chip-prompt" data-prompt="Car for 7 people to Hyderabad this weekend">Family trip</button>
+        <button type="button" class="chip-prompt" data-prompt="Is the Fortuner available tomorrow?">Availability</button>
+        <button type="button" class="chip-prompt" data-prompt="What documents do I need?">Documents</button>
+        <button type="button" class="chip-prompt" data-prompt="How do deposits and refunds work?">Deposits</button>
+      </div>
+
+      <div class="ai-chat-messages" id="ai-chat-messages">
+        <div class="ai-msg ai-msg-bot">
+          <div class="ai-msg-avatar" aria-hidden="true">W</div>
+          <div class="ai-msg-content">
+            Hi! Tell me how many people, your budget or your dates, and I'll suggest cars that are actually free. Try "mujhe kal ke liye sasti gari chahiye".
+          </div>
+        </div>
+      </div>
+
+      <form class="ai-chat-input-form" id="ai-chat-form">
+        <input type="text" id="ai-chat-input" placeholder="Ask about cars, dates, deposits…" maxlength="500" autocomplete="off" aria-label="Message">
+        <button type="submit" class="btn btn-ai-send" id="btn-send-ai" aria-label="Send">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><line x1="22" x2="11" y1="2" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        </button>
+      </form>
+    </div>
+
+    <button type="button" class="ai-bubble-btn" id="btn-toggle-ai-chat" aria-label="Open assistant">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
+    </button>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/auth.js"></script>
+  <script src="/js/cars.js"></script>
+  <script src="/js/booking.js"></script>
+  <script src="/js/kyc.js"></script>
+  <script src="/js/notifications.js"></script>
+  <script src="/js/ownerDashboard.js"></script>
+  <script src="/js/adminDashboard.js"></script>
+  <script src="/js/aiChat.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

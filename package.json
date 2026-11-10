@@ -1,0 +1,35 @@
+{
+  "name": "wayfare-car-rental-aws",
+  "version": "1.0.0",
+  "description": "WayFare: A Cloud-Based Car Rental Platform on AWS (Bahria University CSC-490)",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "seed": "node server/db/seed.js",
+    "test": "node tests/api.test.js"
+  },
+  "keywords": [
+    "car-rental",
+    "aws",
+    "cloud-computing",
+    "karachi",
+    "express",
+    "nodejs",
+    "postgresql",
+    "bedrock"
+  ],
+  "author": "Ahsanullah Muhammad Rauf, Saniya Raza, Aiesha Asad",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.8",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "pg": "^8.23.1",
+    "uuid": "^14.0.3"
+  }
+}
