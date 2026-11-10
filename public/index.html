@@ -59,13 +59,13 @@
           </div>
         </div>
 
-        <div class="user-pill" id="user-pill" hidden>
-          <div class="user-avatar" id="user-avatar"></div>
-          <div class="user-meta">
+        <button type="button" class="user-pill" id="user-pill" title="Account settings" hidden>
+          <span class="user-avatar" id="user-avatar"></span>
+          <span class="user-meta">
             <span class="user-name" id="user-display-name"></span>
             <span class="user-role-badge" id="user-display-role"></span>
-          </div>
-        </div>
+          </span>
+        </button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-logout" hidden>Log out</button>
       </div>
     </div>
@@ -209,7 +209,7 @@
       <div class="table-responsive">
         <table class="data-table">
           <thead>
-            <tr><th>Reference</th><th>Vehicle</th><th>Customer</th><th>Dates</th><th>Rental</th><th>Status</th></tr>
+            <tr><th>Reference</th><th>Vehicle</th><th>Customer</th><th>Dates</th><th>Rental</th><th>Status</th><th>Actions</th></tr>
           </thead>
           <tbody id="owner-bookings-table-body"></tbody>
         </table>
@@ -516,10 +516,17 @@
               <input type="text" id="car-location" placeholder="e.g. DHA Phase 6, Karachi" maxlength="100" required>
             </div>
           </div>
-          <div class="form-group">
-            <label for="car-image-url">Photo URL (optional)</label>
-            <input type="url" id="car-image-url" placeholder="https://… (a photo of this exact car)">
-            <small class="form-hint">Must start with https://. Leave empty to use a generic placeholder photo.</small>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="car-photo-file">Photo of the car (optional)</label>
+              <input type="file" id="car-photo-file" accept="image/jpeg,image/png,image/webp">
+              <small class="form-hint" id="car-photo-hint">JPG, PNG or WEBP, up to 5 MB.</small>
+            </div>
+            <div class="form-group">
+              <label for="car-image-url">Or a photo link</label>
+              <input type="url" id="car-image-url" placeholder="https://…">
+              <small class="form-hint">Must start with https://. With neither, a plain placeholder is shown.</small>
+            </div>
           </div>
           <div class="form-group">
             <label for="car-features-input">Features (optional, comma separated)</label>
@@ -568,6 +575,101 @@
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
             <button type="submit" class="btn btn-primary">Save record</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="account-modal-title">Your account</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="form-profile" class="form-grid" novalidate>
+          <div class="form-group">
+            <label for="account-email">Email</label>
+            <input type="email" id="account-email" readonly>
+            <small class="form-hint">Your email is your sign-in name and can't be changed.</small>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="account-name">Full name</label>
+              <input type="text" id="account-name" autocomplete="name" minlength="2" maxlength="100" required>
+            </div>
+            <div class="form-group">
+              <label for="account-phone">Mobile number</label>
+              <input type="tel" id="account-phone" autocomplete="tel" maxlength="20" required>
+            </div>
+          </div>
+          <p class="form-error" id="profile-form-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="submit" class="btn btn-primary" id="btn-save-profile">Save details</button>
+          </div>
+        </form>
+
+        <hr class="modal-divider">
+
+        <form id="form-password" class="form-grid" novalidate>
+          <h4 class="form-section-title">Change password</h4>
+          <div class="form-group">
+            <label for="account-current-password">Current password</label>
+            <input type="password" id="account-current-password" autocomplete="current-password" required>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="account-new-password">New password</label>
+              <input type="password" id="account-new-password" autocomplete="new-password" minlength="8" maxlength="128" required>
+            </div>
+            <div class="form-group">
+              <label for="account-confirm-password">Repeat new password</label>
+              <input type="password" id="account-confirm-password" autocomplete="new-password" minlength="8" maxlength="128" required>
+            </div>
+          </div>
+          <small class="form-hint">At least 8 characters. Other devices signed in to this account will be signed out.</small>
+          <p class="form-error" id="password-form-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="submit" class="btn btn-secondary" id="btn-change-password">Change password</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="return-modal" role="dialog" aria-modal="true" aria-labelledby="return-modal-title">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h3 class="modal-title" id="return-modal-title">Record car return</h3>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="return-trip-summary" class="return-summary"></div>
+        <form id="form-return" class="form-grid" novalidate>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="return-date">Returned on</label>
+              <input type="date" id="return-date" required>
+            </div>
+            <div class="form-group">
+              <label for="return-km">Kilometres driven <span class="muted">(optional)</span></label>
+              <input type="number" id="return-km" min="0" max="100000" step="1" inputmode="numeric" placeholder="From the odometer">
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="return-damage">Damage charge (PKR)</label>
+            <input type="number" id="return-damage" min="0" max="2000000" step="1" value="0" inputmode="numeric">
+          </div>
+          <div class="form-group">
+            <label for="return-notes">Notes <span class="muted">(optional)</span></label>
+            <textarea id="return-notes" rows="2" maxlength="500" placeholder="Fuel level, scratches, items left in the car…"></textarea>
+          </div>
+          <div class="price-breakdown" id="return-preview" aria-live="polite"></div>
+          <p class="form-error" id="return-form-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-submit-return">Record return</button>
           </div>
         </form>
       </div>

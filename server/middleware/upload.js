@@ -6,8 +6,9 @@ const config = require('../config');
 
 const uploadBaseDir = config.uploadDir;
 const kycDir = path.join(uploadBaseDir, 'kyc');
+const carPhotoDir = path.join(uploadBaseDir, 'cars');
 
-[uploadBaseDir, kycDir].forEach(dir => {
+[uploadBaseDir, kycDir, carPhotoDir].forEach(dir => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -89,8 +90,31 @@ const uploadKYC = multer({
   fileFilter
 });
 
+// Car photos: images only, one per request. Served publicly by GET /api/cars/:id/photo.
+const PHOTO_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'];
+const PHOTO_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+const uploadCarPhoto = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, carPhotoDir),
+    filename: (req, file, cb) => cb(null, `car_${uuidv4()}${path.extname(file.originalname).toLowerCase()}`)
+  }),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!PHOTO_EXTENSIONS.includes(ext) || !PHOTO_MIME_TYPES.includes(file.mimetype)) {
+      const err = new Error('The photo must be a JPG, PNG or WEBP image.');
+      err.status = 400;
+      return cb(err, false);
+    }
+    cb(null, true);
+  }
+});
+
 module.exports = {
   uploadKYC,
+  uploadCarPhoto,
+  carPhotoDir,
   kycDir,
   CONTENT_TYPES,
   hasValidSignature,

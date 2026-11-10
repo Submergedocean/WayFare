@@ -41,7 +41,7 @@ const BookingModule = {
 
     const summary = `
       <div class="booking-car-summary">
-        <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="">
+        <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" data-car-photo>
         <div>
           <div class="car-head">
             <h4>${escapeHTML(car.title)}</h4>
@@ -71,6 +71,10 @@ const BookingModule = {
       return;
     }
 
+    // One key per booking form: if "Confirm" is sent twice (a double click, or a retry after the connection
+    // dropped) the server returns the first booking instead of making another
+    this.requestKey = newRequestKey();
+
     const searched = presetDates || CarsModule.getSearchDates();
     const start = searched ? searched.start : karachiDate(1);
     const end = searched ? searched.end : karachiDate(4);
@@ -84,7 +88,7 @@ const BookingModule = {
           </div>
           <div class="form-group">
             <label for="booking-end-date">Return date</label>
-            <input type="date" id="booking-end-date" value="${end}" min="${start}" max="${shiftDate(start, BOOKING_RULES.maxRentalDays)}" required>
+            <input type="date" id="booking-end-date" value="${end}" min="${start}" max="${lastReturnDate(start)}" required>
           </div>
         </div>
         <p class="availability-line" id="booking-availability" aria-live="polite"></p>
@@ -105,7 +109,7 @@ const BookingModule = {
           <div class="price-row"><span>Rental fee</span><strong id="calc-rental-fee"></strong></div>
           <div class="price-row"><span>Refundable security deposit</span><strong class="deposit" id="calc-deposit">${formatPKR(car.security_deposit)}</strong></div>
           <div class="price-row total"><span>Total paid now</span><strong id="calc-grand-total"></strong></div>
-          <small class="muted">Priced per day (pickup to return date, minimum 1 day). The car is reserved for you up to and including the return date. The deposit is refunded after the car is checked back in, or in full if you cancel before the pickup day.</small>
+          <small class="muted">Every calendar day counts, pickup and return day included (10 to 12 Oct is 3 days), and the car is yours until the end of the return day. ${Number(car.mileage_limit_km) ? `Includes ${Number(car.mileage_limit_km)} km a day; extra kilometres are ${formatPKR(car.excess_km_rate)} each. ` : ''}The deposit comes back when the car is returned, less any late days, extra kilometres or damage, or in full if you cancel before the pickup day.</small>
         </div>
 
         <fieldset class="form-group payment-fieldset">
@@ -140,7 +144,7 @@ const BookingModule = {
     const endInp = document.getElementById('booking-end-date');
     startInp.addEventListener('change', () => {
       endInp.min = startInp.value || karachiDate(0);
-      endInp.max = isISODate(startInp.value) ? shiftDate(startInp.value, BOOKING_RULES.maxRentalDays) : '';
+      endInp.max = isISODate(startInp.value) ? lastReturnDate(startInp.value) : '';
       this.onDatesChanged();
     });
     endInp.addEventListener('change', () => this.onDatesChanged());
@@ -207,7 +211,7 @@ const BookingModule = {
       return;
     }
 
-    const days = Math.max(1, daysBetween(start, end));
+    const days = rentalDays(start, end);
     const rental = days * Number(car.daily_rate);
     document.getElementById('calc-days').textContent = `${days} ${days === 1 ? 'day' : 'days'} × ${formatPKR(car.daily_rate)}`;
     document.getElementById('calc-rental-fee').textContent = formatPKR(rental);
@@ -289,7 +293,7 @@ const BookingModule = {
         special_requests: document.getElementById('booking-special-req').value.trim(),
         payment_method: document.querySelector('input[name="payment_method"]:checked').value,
         account_last4: last4
-      });
+      }, { 'Idempotency-Key': this.requestKey });
 
       Modal.close('booking-modal');
       showToast(`Booking confirmed. Reference ${res.booking.id}.`, 'success');
@@ -300,7 +304,10 @@ const BookingModule = {
       const created = this.bookings.find(b => b.id === res.booking.id);
       if (created) this.showReceipt(created);
     } catch (err) {
-      errorEl.textContent = err.message;
+      // The server answered "no" (dates taken, invalid input), so nothing was booked: the next try is a new request.
+      // Without an answer (connection lost) or on a server error the key is kept, so a retry can't book twice.
+      if (err.status && err.status < 500) this.requestKey = newRequestKey();
+      errorEl.textContent = err.status ? err.message : 'Could not reach WayFare. Check your connection and press Confirm again; you will not be charged twice.';
       errorEl.hidden = false;
       submitBtn.disabled = false;
       submitBtn.textContent = 'Confirm booking';
@@ -342,12 +349,12 @@ const BookingModule = {
         // "Refunded" means the whole payment went back (a cancelled booking). After a completed trip only the
         // deposit goes back; the rental fee stays paid.
         const refunded = b.payment_status === 'refunded';
-        const depositBack = refunded || b.deposit_status === 'refunded';
+        const charges = settlementLines(b);
         return `
           <div class="booking-item">
             <div class="booking-top">
               <span class="booking-ref">${escapeHTML(b.id)}</span>
-              ${bookingStatusBadge(b.status)}
+              ${bookingStatusBadge(b)}
             </div>
             <div class="car-head">
               <h4 class="booking-car-name">${escapeHTML(b.car ? b.car.title : 'Vehicle')}</h4>
@@ -356,8 +363,12 @@ const BookingModule = {
             ${routeHTML(b.pickup_location, b.start_date, b.dropoff_location, b.end_date)}
             <div class="money-lines">
               <div><span>Rental, ${days} ${days === 1 ? 'day' : 'days'}</span><span>${formatPKR(b.total_price)}</span></div>
-              <div><span>Deposit, ${depositBack ? 'refunded' : 'refunded at return'}</span><span>${formatPKR(b.security_deposit)}</span></div>
+              <div><span>Deposit, ${escapeHTML(depositStatusText(b))}</span><span>${formatPKR(b.security_deposit)}</span></div>
+              ${charges.map(([label, amount]) => `<div class="charge-line"><span>${escapeHTML(label)}</span><span>− ${formatPKR(amount)}</span></div>`).join('')}
+              ${charges.length ? `<div><span>Deposit returned</span><span>${formatPKR(b.deposit_refund_amount)}</span></div>` : ''}
+              ${Number(b.amount_due) > 0 ? `<div class="charge-line"><span>Still to pay</span><span>${formatPKR(b.amount_due)}</span></div>` : ''}
             </div>
+            ${b.overdue ? `<p class="booking-note overdue-note">The return date has passed. Please bring the car back to ${escapeHTML(shortHub(b.dropoff_location))}; each late day is charged at the daily rate from your deposit.</p>` : ''}
             ${b.special_requests ? `<p class="booking-note">Requests: ${escapeHTML(b.special_requests)}</p>` : ''}
             <div class="booking-footer">
               <span class="muted">${payment ? `${escapeHTML(PAYMENT_LABELS[payment.payment_method] || payment.payment_method)} ···· ${escapeHTML(payment.account_or_card_last4)} · ` : ''}${escapeHTML(refunded ? 'Refunded' : b.payment_status === 'paid' ? 'Paid' : String(b.payment_status))}</span>
@@ -395,7 +406,7 @@ const BookingModule = {
           <div class="receipt-brand"><img src="/assets/images/wayfare-mark.svg" alt=""><span>Way<span class="brand-accent">Fare</span></span></div>
           <div class="muted">Car rental · Karachi</div>
         </div>
-        ${bookingStatusBadge(b.status)}
+        ${bookingStatusBadge(b)}
       </div>
       ${row('Booking reference', `<strong>${escapeHTML(b.id)}</strong>`)}
       ${row('Booked on', escapeHTML(formatDateTime(b.created_at)))}
@@ -411,7 +422,15 @@ const BookingModule = {
       ${payment ? row('Paid with', `${escapeHTML(PAYMENT_LABELS[payment.payment_method] || payment.payment_method)} ···· ${escapeHTML(payment.account_or_card_last4)}`) : ''}
       ${payment ? row('Transaction reference', escapeHTML(payment.transaction_reference)) : ''}
       ${row('Payment status', escapeHTML(String(b.payment_status).toUpperCase()))}
-      ${row('Security deposit', b.payment_status === 'refunded' || b.deposit_status === 'refunded' ? 'REFUNDED' : 'HELD UNTIL RETURN')}
+      ${row('Security deposit', escapeHTML(depositStatusText(b).toUpperCase()))}
+      ${b.returned_on ? `
+        <hr>
+        ${row('Car returned', escapeHTML(formatDate(b.returned_on)))}
+        ${b.km_driven !== null && b.km_driven !== undefined ? row('Kilometres driven', `${Number(b.km_driven)} km <span class="muted">(${Number(b.allowance_km)} km included)</span>`) : ''}
+        ${settlementLines(b).map(([label, amount]) => row(label, `− ${formatPKR(amount)}`)).join('')}
+        ${row('Deposit returned to you', `<strong>${formatPKR(b.deposit_refund_amount)}</strong>`)}
+        ${Number(b.amount_due) > 0 ? row('Still to pay', `<strong>${formatPKR(b.amount_due)}</strong>`) : ''}
+        ${b.return_notes ? row('Return notes', escapeHTML(b.return_notes)) : ''}` : ''}
       <p class="muted receipt-foot">Payments in this version are simulated; no money was charged.</p>`;
     Modal.open('receipt-modal');
   }

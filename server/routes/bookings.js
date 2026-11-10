@@ -3,7 +3,6 @@ const db = require('../db');
 const { authenticate, requireVerifiedKYC } = require('../middleware/auth');
 const BookingEngine = require('../services/bookingEngine');
 const rateLimiter = require('../middleware/rateLimiter');
-const crypto = require('crypto');
 const { todayInKarachi } = require('../services/dates');
 
 const PAYMENT_METHODS = ['jazzcash', 'easypaisa', 'card'];
@@ -59,6 +58,12 @@ router.post('/', bookingLimiter, authenticate, requireVerifiedKYC, async (req, r
       return res.status(400).json({ success: false, message: inputError });
     }
 
+    // Optional retry key: the browser sends one per booking form, so a repeated request returns the same booking
+    const idempotencyKey = req.get('Idempotency-Key') || null;
+    if (idempotencyKey !== null && !/^[A-Za-z0-9-]{8,64}$/.test(idempotencyKey)) {
+      return res.status(400).json({ success: false, message: 'Idempotency-Key must be 8-64 letters, digits or dashes.' });
+    }
+
     const result = await BookingEngine.createBooking({
       carId: car_id,
       customerId: req.user.id,
@@ -66,37 +71,30 @@ router.post('/', bookingLimiter, authenticate, requireVerifiedKYC, async (req, r
       endDate: end_date,
       pickupLocation: pickup_location,
       dropoffLocation: dropoff_location,
-      specialRequests: special_requests
+      specialRequests: special_requests,
+      paymentMethod: payment_method,
+      accountLast4: account_last4,
+      idempotencyKey
     });
 
-    // Record payment ledger transaction (simulated gateway: nothing is actually charged)
-    const txPrefix = payment_method === 'jazzcash' ? 'JC' : payment_method === 'easypaisa' ? 'EP' : 'TX';
-    const txRef = `${txPrefix}-${crypto.randomInt(100000000, 1000000000)}`;
-
-    const payment = db.payments.create({
-      booking_id: result.booking.id,
-      amount: result.breakdown.rentalTotal,
-      deposit_amount: result.breakdown.refundableDeposit,
-      payment_method,
-      account_or_card_last4: account_last4,
-      transaction_reference: txRef,
-      status: 'completed'
-    });
-
-    return res.status(201).json({
+    const payment = result.payment;
+    return res.status(result.replayed ? 200 : 201).json({
       success: true,
-      message: 'Booking confirmed and payment processed successfully!',
+      message: result.replayed
+        ? 'This booking was already confirmed.'
+        : 'Booking confirmed. Payment recorded (simulated: no money was charged).',
+      replayed: result.replayed,
       booking: result.booking,
       car: result.car,
       breakdown: result.breakdown,
-      payment: {
+      payment: payment ? {
         id: payment.id,
         method: payment.payment_method,
         transaction_reference: payment.transaction_reference,
         amount: payment.amount,
         deposit_amount: payment.deposit_amount,
         status: payment.status
-      }
+      } : null
     });
   } catch (err) {
     // Client errors (bad dates, 409 double-booking conflicts) are expected outcomes, not server faults
@@ -125,6 +123,7 @@ router.get('/my', authenticate, (req, res) => {
     }
 
     // Attach car details to each booking
+    const today = todayInKarachi();
     const enriched = bookings.map(b => {
       const car = carsById.get(b.car_id);
       const payments = paymentsByBooking.get(b.id) || [];
@@ -137,7 +136,8 @@ router.get('/my', authenticate, (req, res) => {
           image_url: car.image_url,
           location_area: car.location_area
         } : null,
-        payments
+        payments,
+        overdue: BookingEngine.isOverdue(b, today)
       };
     });
 
@@ -181,7 +181,8 @@ router.get('/:id', authenticate, (req, res) => {
         customer_name: customer ? customer.name : 'Unknown',
         customer_phone: customer ? customer.phone : 'Unknown',
         car,
-        payments
+        payments,
+        overdue: BookingEngine.isOverdue(booking)
       }
     });
   } catch (err) {

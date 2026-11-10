@@ -63,7 +63,12 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .nav-tab:hover { color: var(--ink); }
 .nav-tab.active { color: var(--ink); border-bottom-color: var(--sign); }
 .header-user { display: flex; align-items: center; gap: 10px; }
-.user-pill { display: flex; align-items: center; gap: 8px; }
+.user-pill { display: flex; align-items: center; gap: 8px; background: none; border: 0; padding: 4px 6px; margin: -4px -6px; border-radius: 4px; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.user-pill:hover { background: var(--sign-tint); }
+.user-pill:focus-visible { outline: 2px solid var(--sign); outline-offset: 2px; }
+.modal-divider { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
+.form-section-title { font-family: var(--font-sign); font-size: 18px; font-weight: 600; margin: 0; }
+input[readonly] { background: var(--paper, #F6F5F1); color: var(--text-2); }
 .user-avatar { width: 32px; height: 32px; border-radius: 50%; background: var(--sign-tint); color: var(--sign); font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; }
 .user-meta { display: flex; flex-direction: column; line-height: 1.2; }
 .user-name { font-size: 14px; font-weight: 500; }
@@ -140,6 +145,7 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .tone-active { color: var(--sign); }
 .tone-done { color: var(--text-2); } .tone-done .status-dot { background: #9A9C96; }
 .tone-cancelled { color: var(--danger); }
+.tone-overdue { color: var(--danger); font-weight: 600; }
 .kyc-status-badge { display: inline-flex; font-size: 13px; font-weight: 500; padding: 4px 10px; border-radius: 3px; margin-bottom: 14px; }
 .status-verified { background: var(--sign-tint); color: var(--sign); }
 .status-pending { background: var(--lane-tint); color: var(--lane-ink); }
@@ -173,6 +179,9 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .money-lines span:first-child { color: var(--text-2); }
 .money-lines span:last-child { font-variant-numeric: tabular-nums; }
 .booking-note { font-size: 13px; color: var(--text-2); margin-top: 8px; }
+.booking-note.overdue-note { color: var(--danger); }
+.money-lines .charge-line span:last-child { color: var(--danger); }
+.cell-sub { display: block; margin-top: 3px; font-size: 12px; color: var(--text-2); }
 .booking-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 10px; margin-top: 12px; font-size: 12.5px; }
 .booking-actions { display: flex; gap: 6px; }
 
@@ -214,6 +223,10 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .price-row > span:first-child { color: var(--text-2); }
 .price-row.total { border-top: 1px solid var(--line); padding-top: 8px; font-size: 15px; }
 .price-row.total > span:first-child { color: var(--ink); font-weight: 500; }
+.return-summary { margin-bottom: 14px; }
+.return-summary .car-head h4 { margin: 0; }
+.return-summary .route { margin: 10px 0 6px; }
+#return-preview:empty { display: none; }
 .price-breakdown small { font-size: 12px; color: var(--text-2); }
 .payment-fieldset { border: none; }
 .payment-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }

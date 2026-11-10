@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const config = require('./config');
+const { acquireDataLock, assertNoSeededPasswords } = require('./services/startupChecks');
 const errorHandler = require('./middleware/errorHandler');
 const rateLimiter = require('./middleware/rateLimiter');
 
@@ -113,8 +114,12 @@ app.use((req, res, next) => {
 app.use(errorHandler);
 
 // Start the HTTP server only when run directly (npm start / npm run dev), not when imported by tests
+// Starts the HTTP server. Tests load `app` directly and skip these start-up checks.
 function start(port = config.port, host = config.host) {
-  return app.listen(port, host, () => {
+  acquireDataLock(config.dataDir);
+  assertNoSeededPasswords(config);
+
+  const server = app.listen(port, host, () => {
     console.log('========================================================');
     console.log(`🚀 WayFare Server is running at http://localhost:${port}`);
     console.log(`🔌 Reachable from: ${host === '0.0.0.0' ? 'any device on this network' : 'this computer only'} (HOST=${host})`);
@@ -123,16 +128,36 @@ function start(port = config.port, host = config.host) {
     console.log(`📬 Notifications: ${config.notificationDriver}`);
     console.log(`🎭 Demo persona switcher: ${config.demoMode ? 'ENABLED' : 'disabled'}`);
     console.log('========================================================');
-    if (config.demoMode && config.isProduction) {
-      console.warn('⚠️  DEMO_MODE is enabled in production: anyone can log in as the demo admin.');
-    } else if (config.demoMode && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+    if (config.demoMode && host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
       console.warn('⚠️  DEMO_MODE is on and the app is reachable from other devices: anyone on this network can sign in as the demo admin.');
     }
   });
+
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`❌ Port ${port} is already in use. Stop the other program (or WayFare server) using it, or set PORT in .env.`);
+      process.exit(1);
+    }
+    throw err;
+  });
+
+  // Ctrl+C, `npm run dev` restarts and service managers: finish open requests, then exit (which releases the data lock)
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => {
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 3000).unref();
+    });
+  }
+  return server;
 }
 
 if (require.main === module) {
-  start();
+  try {
+    start();
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
 }
 
 module.exports = { app, start };

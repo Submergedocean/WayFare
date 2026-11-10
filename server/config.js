@@ -47,6 +47,12 @@ function resolveTrustProxy() {
   return raw; // e.g. 'loopback' or a comma-separated list of subnets
 }
 
+// Demo persona switcher (1-click login as seeded accounts). On by default in development, off in production.
+const demoMode = process.env.DEMO_MODE !== undefined ? process.env.DEMO_MODE === 'true' : !isProduction;
+if (isProduction && demoMode) {
+  throw new Error('[config] Refusing to start in production with DEMO_MODE=true: anyone could sign in as the demo admin. Remove DEMO_MODE or set it to false.');
+}
+
 module.exports = {
   port: parseInt(process.env.PORT, 10) || 3000,
   // Network interface to listen on. In development only this computer can reach the app (127.0.0.1), because demo
@@ -62,8 +68,7 @@ module.exports = {
   // Extra origins allowed to call the API from a browser (comma-separated). Empty = same-origin only.
   corsOrigins: (process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
 
-  // Demo persona switcher (1-click login as seeded accounts). On by default in development, off in production.
-  demoMode: process.env.DEMO_MODE !== undefined ? process.env.DEMO_MODE === 'true' : !isProduction,
+  demoMode,
 
   // Database configuration
   usePostgres: process.env.USE_POSTGRES === 'true',

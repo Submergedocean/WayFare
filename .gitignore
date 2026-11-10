@@ -27,6 +27,7 @@ server/uploads/**
 # They are recreated with the demo data by `npm run seed`, so a fresh clone needs that command once.
 server/db/data/*.json
 server/db/data/*.tmp.*
+server/db/data/.server.lock
 
 # Kept locally, not shared in the repository:
 # AI assistant guide and settings, internal review/learning docs, and design prototypes.

@@ -2,6 +2,7 @@ const express = require('express');
 const db = require('../db');
 const { authenticate, requireRole, ownerStatus } = require('../middleware/auth');
 const NotificationService = require('../services/notificationService');
+const BookingEngine = require('../services/bookingEngine');
 
 const router = express.Router();
 
@@ -37,6 +38,7 @@ router.get('/overview', (req, res) => {
         maintenance_vehicles: cars.filter(c => c.status === 'maintenance').length,
         total_bookings: bookings.length,
         active_bookings: bookings.filter(b => b.status === 'active').length,
+        overdue_bookings: bookings.filter(b => BookingEngine.isOverdue(b)).length,
         upcoming_bookings: bookings.filter(b => b.status === 'confirmed').length,
         upcoming_volume_pkr: upcomingVolume,
         completed_bookings: bookings.filter(b => b.status === 'completed').length,

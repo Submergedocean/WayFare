@@ -36,7 +36,8 @@ function parseBudget(text) {
   return value >= 1000 ? value : null;
 }
 
-// Returns { start, nights } for phrases like "tomorrow", "kal", "2026-11-03", "this weekend", "for 3 days"
+// Returns { start, days } for phrases like "tomorrow", "kal", "2026-11-03", "this weekend", "for 3 days".
+// Days are calendar days, pickup and return day included (the booking policy in bookingEngine.js).
 function parseDates(text, today) {
   let start = null;
   const iso = text.match(/\b(\d{4}-\d{2}-\d{2})\b/);
@@ -51,9 +52,11 @@ function parseDates(text, today) {
   }
 
   const duration = text.match(/(\d{1,2})\s*(days?|din|nights?)/);
-  // Never suggest a range longer than a booking is allowed to be
-  const nights = duration ? Math.min(BookingEngine.MAX_RENTAL_DAYS, Math.max(1, parseInt(duration[1], 10))) : 1;
-  return start ? { start, nights } : null;
+  // Never suggest a range longer than a booking is allowed to be; a weekend is Saturday and Sunday
+  const days = duration
+    ? Math.min(BookingEngine.MAX_RENTAL_DAYS, Math.max(1, parseInt(duration[1], 10)))
+    : (has(text, ['weekend']) ? 2 : 1);
+  return start ? { start, days } : null;
 }
 
 // True when `word` appears in `text` as a whole word. Plain string search on purpose: make and model are typed by
@@ -137,7 +140,7 @@ class AIAssistant {
     const wantsBig = has(text, BIG_WORDS);
     const longTrip = has(text, LONG_TRIP_WORDS);
 
-    const range = dates ? { start: dates.start, end: addDays(dates.start, dates.nights) } : null;
+    const range = dates ? { start: dates.start, end: addDays(dates.start, dates.days - 1) } : null;
     const isFree = car => {
       if (!range) return true;
       try {

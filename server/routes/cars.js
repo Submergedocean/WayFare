@@ -1,6 +1,8 @@
 const express = require('express');
+const path = require('path');
 const db = require('../db');
 const BookingEngine = require('../services/bookingEngine');
+const { carPhotoDir, CONTENT_TYPES } = require('../middleware/upload');
 
 const router = express.Router();
 
@@ -101,8 +103,7 @@ router.get('/:id/availability', (req, res) => {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
 
-    const totalRental = Number(car.daily_rate) * days;
-    const deposit = Number(car.security_deposit || 15000);
+    const price = BookingEngine.priceFor(car, days);
 
     return res.json({
       success: true,
@@ -110,10 +111,10 @@ router.get('/:id/availability', (req, res) => {
       reason: availability.reason || null,
       pricing: {
         days,
-        daily_rate: Number(car.daily_rate),
-        total_rental: totalRental,
-        security_deposit: deposit,
-        grand_total: totalRental + deposit
+        daily_rate: price.dailyRate,
+        total_rental: price.rentalTotal,
+        security_deposit: price.refundableDeposit,
+        grand_total: price.grandTotal
       }
     });
   } catch (err) {
@@ -123,6 +124,28 @@ router.get('/:id/availability', (req, res) => {
     console.error('Availability error:', err);
     return res.status(500).json({ success: false, message: 'Failed to check availability.' });
   }
+});
+
+/**
+ * GET /api/cars/:id/photo
+ * The photo the owner uploaded for this car (public, like the listing itself)
+ */
+router.get('/:id/photo', (req, res) => {
+  const car = db.cars.findById(req.params.id);
+  if (!car || !car.photo_file) {
+    return res.status(404).json({ success: false, message: 'This car has no uploaded photo.' });
+  }
+  const fileName = path.basename(car.photo_file);
+  const type = CONTENT_TYPES[path.extname(fileName).toLowerCase()];
+  if (!type || type === 'application/pdf') {
+    return res.status(404).json({ success: false, message: 'This car has no uploaded photo.' });
+  }
+  res.setHeader('Content-Type', type);
+  // Each upload gets a new ?v= URL, so a cached copy is never stale
+  res.setHeader('Cache-Control', 'public, max-age=604800');
+  return res.sendFile(path.join(carPhotoDir, fileName), err => {
+    if (err && !res.headersSent) res.status(404).json({ success: false, message: 'Photo file is missing.' });
+  });
 });
 
 module.exports = router;

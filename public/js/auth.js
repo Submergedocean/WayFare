@@ -16,9 +16,18 @@ const AuthState = {
     const registerForm = document.getElementById('form-register');
 
     document.getElementById('btn-open-auth-modal').addEventListener('click', () => this.openAuthModal('login'));
-    document.getElementById('btn-logout').addEventListener('click', () => {
-      this.logout();
+    document.getElementById('btn-logout').addEventListener('click', async () => {
+      await this.logout();
       showToast('You have been logged out.', 'info');
+    });
+    document.getElementById('user-pill').addEventListener('click', () => this.openAccountModal());
+    document.getElementById('form-profile').addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.saveProfile();
+    });
+    document.getElementById('form-password').addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.changePassword();
     });
 
     document.querySelectorAll('[data-auth-view]').forEach(btn => {
@@ -130,13 +139,85 @@ const AuthState = {
     }
   },
 
-  logout() {
+  // Ends the session on the server too (best effort: signing out locally must work even when offline)
+  async logout() {
+    if (API.getToken()) {
+      try {
+        await API.post('/auth/logout');
+      } catch (err) {
+        // the token is dropped below either way
+      }
+    }
     API.setToken(null);
     localStorage.setItem(LOGGED_OUT_FLAG, '1');
     this.currentUser = null;
     this.activeRole = null;
     this.updateUI();
     window.dispatchEvent(new CustomEvent('auth:changed', { detail: null }));
+  },
+
+  openAccountModal() {
+    const user = this.currentUser;
+    if (!user) return;
+    document.getElementById('account-email').value = user.email;
+    document.getElementById('account-name').value = user.name;
+    document.getElementById('account-phone').value = user.phone || '';
+    document.getElementById('form-password').reset();
+    document.getElementById('profile-form-error').hidden = true;
+    document.getElementById('password-form-error').hidden = true;
+    Modal.open('account-modal');
+  },
+
+  async saveProfile() {
+    const errorEl = document.getElementById('profile-form-error');
+    const btn = document.getElementById('btn-save-profile');
+    btn.disabled = true;
+    try {
+      const res = await API.put('/auth/profile', {
+        name: document.getElementById('account-name').value.trim(),
+        phone: document.getElementById('account-phone').value.trim()
+      });
+      errorEl.hidden = true;
+      this.currentUser = { ...this.currentUser, ...res.user };
+      this.updateUI();
+      showToast('Your details have been saved.', 'success');
+    } catch (err) {
+      errorEl.textContent = err.message;
+      errorEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  },
+
+  async changePassword() {
+    const errorEl = document.getElementById('password-form-error');
+    const current = document.getElementById('account-current-password').value;
+    const next = document.getElementById('account-new-password').value;
+    const repeat = document.getElementById('account-confirm-password').value;
+    const showError = (message) => {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+    };
+    if (!current) return showError('Enter your current password.');
+    if (next.length < 8) return showError('The new password must be at least 8 characters.');
+    if (next !== repeat) return showError('The two new passwords do not match.');
+
+    const btn = document.getElementById('btn-change-password');
+    btn.disabled = true;
+    try {
+      const res = await API.post('/auth/change-password', { current_password: current, new_password: next });
+      // The old token stopped working; keep this device signed in with the new one
+      API.setToken(res.token);
+      this.currentUser = { ...this.currentUser, ...res.user };
+      document.getElementById('form-password').reset();
+      errorEl.hidden = true;
+      Modal.close('account-modal');
+      showToast(res.message, 'success');
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
   },
 
   // Re-reads the signed-in user (e.g. after KYC approval or owner approval). Returns true if signed in.

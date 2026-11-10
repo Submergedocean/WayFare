@@ -6,7 +6,7 @@ const config = require('../config');
 
 // In local mode, store JSON files inside server/db/data/ (or DATA_DIR when set, e.g. by the test suite)
 const DATA_DIR = config.dataDir;
-const COLLECTIONS = ['users', 'cars', 'bookings', 'kyc', 'payments', 'maintenance', 'notifications'];
+const COLLECTIONS = ['users', 'cars', 'bookings', 'kyc', 'payments', 'maintenance', 'notifications', 'revoked_tokens'];
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -127,6 +127,20 @@ const db = {
     }
   },
 
+  // --- SIGNED-OUT SESSIONS ---
+  // Tokens ended by "Log out" before they expire. Entries are dropped once the token would have expired anyway.
+  revokedTokens: {
+    add(jti, expiresAt) {
+      const now = Date.now();
+      const list = readCollection('revoked_tokens').filter(t => new Date(t.expires_at).getTime() > now);
+      if (!list.some(t => t.jti === jti)) list.push({ jti, expires_at: expiresAt });
+      writeCollection('revoked_tokens', list);
+    },
+    has(jti) {
+      return readCollection('revoked_tokens').some(t => t.jti === jti);
+    }
+  },
+
   // --- CARS ---
   cars: {
     list(filters = {}) {
@@ -186,7 +200,7 @@ const db = {
         seats: parseInt(carData.seats, 10) || 5,
         luggage_capacity: parseInt(carData.luggage_capacity, 10) || 2,
         daily_rate: parseFloat(carData.daily_rate),
-        security_deposit: parseFloat(carData.security_deposit || 15000),
+        security_deposit: parseFloat(carData.security_deposit ?? 15000), // 0 is a real value, so `??` not `||`
         location_area: carData.location_area || 'Karachi',
         plate_number: carData.plate_number.toUpperCase().trim(),
         image_url: carData.image_url || '/assets/images/cars/default.jpg',
@@ -226,25 +240,8 @@ const db = {
     }
   },
 
-  // --- BOOKINGS (Concurrency Safe & Overlap Resistant) ---
+  // --- BOOKINGS (overlap rules live in BookingEngine.blockingBookings) ---
   bookings: {
-    findOverlapping(carId, startDate, endDate, excludeBookingId = null) {
-      const bookings = readCollection('bookings');
-      const newStart = new Date(startDate).getTime();
-      const newEnd = new Date(endDate).getTime();
-
-      return bookings.filter(b => {
-        if (b.car_id !== carId) return false;
-        if (excludeBookingId && b.id === excludeBookingId) return false;
-        if (b.status === 'cancelled') return false;
-
-        const bStart = new Date(b.start_date).getTime();
-        const bEnd = new Date(b.end_date).getTime();
-
-        // Mathematical overlap test: (StartA <= EndB) and (EndA >= StartB)
-        return (newStart <= bEnd && newEnd >= bStart);
-      });
-    },
     create(data) {
       const bookings = readCollection('bookings');
       const newBooking = {
@@ -259,9 +256,12 @@ const db = {
         daily_rate: data.daily_rate,
         total_price: data.total_price,
         security_deposit: data.security_deposit,
+        mileage_limit_km: data.mileage_limit_km ?? null,
+        excess_km_rate: data.excess_km_rate ?? null,
         status: data.status || 'confirmed',
         payment_status: data.payment_status || 'paid',
         deposit_status: data.deposit_status || 'held',
+        idempotency_key: data.idempotency_key || null,
         special_requests: data.special_requests || '',
         created_at: new Date().toISOString()
       };

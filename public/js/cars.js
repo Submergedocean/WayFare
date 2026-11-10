@@ -24,7 +24,7 @@ const CarsModule = {
     // Keep the return date picker from offering days before the chosen pickup or beyond the longest rental
     start.addEventListener('change', () => {
       end.min = start.value || karachiDate(0);
-      end.max = isISODate(start.value) ? shiftDate(start.value, BOOKING_RULES.maxRentalDays) : '';
+      end.max = isISODate(start.value) ? lastReturnDate(start.value) : '';
       if (end.value && start.value && end.value < start.value) end.value = start.value;
     });
 
@@ -146,7 +146,7 @@ const CarsModule = {
       return `
         <article class="car-card">
           <div class="car-photo">
-            <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" class="car-image" loading="lazy">
+            <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" class="car-image" loading="lazy" data-car-photo>
           </div>
           <div class="car-body">
             <div class="car-head">

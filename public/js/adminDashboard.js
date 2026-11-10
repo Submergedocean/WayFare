@@ -36,7 +36,7 @@ const AdminDashboardModule = {
       set('admin-stat-users', s.total_users);
       set('admin-stat-user-breakdown', `${s.customers_count} customers • ${s.owners_count} fleet partners`);
       set('admin-stat-active-trips', s.active_bookings);
-      set('admin-stat-upcoming-trips', `${s.upcoming_bookings} upcoming ${s.upcoming_bookings === 1 ? 'trip' : 'trips'}`);
+      set('admin-stat-upcoming-trips', `${s.upcoming_bookings} upcoming ${s.upcoming_bookings === 1 ? 'trip' : 'trips'}${s.overdue_bookings ? ` • ${s.overdue_bookings} overdue` : ''}`);
       set('admin-stat-kyc-pending', s.pending_kyc_verifications + s.pending_owner_applications);
       set('admin-stat-review-sub', `${s.pending_kyc_verifications} ID checks • ${s.pending_owner_applications} partner applications`);
     } catch (err) {

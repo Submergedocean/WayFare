@@ -2,7 +2,10 @@ const CAR_CLASS_LABELS = { Sedan: 'Sedan', SUV: 'SUV', Hatchback: 'Hatchback', L
 
 const OwnerDashboardModule = {
   cars: [],
+  bookings: [],
   editingCarId: null,
+  returnBookingId: null,
+  returnPreviewTimer: null,
 
   init() {
     document.getElementById('btn-open-add-car-modal').addEventListener('click', () => this.openCarModal(null));
@@ -23,6 +26,17 @@ const OwnerDashboardModule = {
     document.getElementById('form-add-maint').addEventListener('submit', (e) => {
       e.preventDefault();
       this.submitMaintenance();
+    });
+
+    document.getElementById('owner-bookings-table-body').addEventListener('click', (e) => {
+      const returnBtn = e.target.closest('.btn-record-return');
+      if (returnBtn) this.openReturnModal(returnBtn.getAttribute('data-booking-id'));
+    });
+    const returnForm = document.getElementById('form-return');
+    returnForm.addEventListener('input', () => this.scheduleReturnPreview());
+    returnForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.submitReturn();
     });
 
     const carsTable = document.getElementById('owner-cars-table-body');
@@ -80,14 +94,14 @@ const OwnerDashboardModule = {
       const a = (await API.get('/fleet/analytics')).analytics;
       const set = (id, text) => { document.getElementById(id).textContent = text; };
       set('owner-stat-revenue', formatPKR(a.total_revenue_pkr));
-      set('owner-stat-revenue-sub', `${a.active_trips} on trip now • ${a.completed_trips} completed`);
+      set('owner-stat-revenue-sub', `${a.active_trips} on trip now${a.overdue_trips ? ` (${a.overdue_trips} overdue)` : ''} • ${a.completed_trips} completed`);
       set('owner-stat-upcoming', formatPKR(a.upcoming_revenue_pkr));
       set('owner-stat-upcoming-sub', `${a.upcoming_trips} confirmed ${a.upcoming_trips === 1 ? 'trip' : 'trips'} ahead`);
       set('owner-stat-vehicles', `${a.total_vehicles} ${a.total_vehicles === 1 ? 'car' : 'cars'}`);
       set('owner-stat-available', `${a.available_vehicles} available • ${a.maintenance_vehicles} in maintenance`);
       set('owner-stat-utilization', `${a.fleet_utilization_percent}%`);
       set('owner-stat-profit', formatPKR(a.net_profit_pkr));
-      set('owner-stat-maintenance', `${formatPKR(a.total_maintenance_expense_pkr)} spent on servicing`);
+      set('owner-stat-maintenance', `${formatPKR(a.total_maintenance_expense_pkr)} spent on servicing${a.extra_charges_pkr ? ` • ${formatPKR(a.extra_charges_pkr)} in return charges` : ''}`);
     } catch (err) {
       showToast(`Could not load fleet figures: ${err.message}`, 'error');
     }
@@ -135,12 +149,15 @@ const OwnerDashboardModule = {
     const countEl = document.getElementById('owner-bookings-count');
     try {
       const bookings = (await API.get('/fleet/bookings')).bookings || [];
+      this.bookings = bookings;
       const upcoming = bookings.filter(b => b.status === 'confirmed').length;
-      countEl.textContent = `${bookings.length} total • ${upcoming} upcoming`;
+      const overdue = bookings.filter(b => b.overdue).length;
+      countEl.textContent = `${bookings.length} total • ${upcoming} upcoming${overdue ? ` • ${overdue} overdue` : ''}`;
       if (!bookings.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="text-center muted">No bookings yet.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center muted">No bookings yet.</td></tr>';
         return;
       }
+      const approved = this.isApproved();
       tbody.innerHTML = bookings.map(b => `
         <tr>
           <td><span class="font-mono">${escapeHTML(b.id)}</span></td>
@@ -148,11 +165,111 @@ const OwnerDashboardModule = {
           <td><div>${escapeHTML(b.customer_name)}</div><small class="muted">${escapeHTML(b.customer_phone)}</small></td>
           <td>${escapeHTML(formatDate(b.start_date))}<br><small class="muted">to ${escapeHTML(formatDate(b.end_date))}</small></td>
           <td>${formatPKR(b.total_price)}</td>
-          <td>${bookingStatusBadge(b.status)}</td>
+          <td>${bookingStatusBadge(b)}${b.returned_on ? `<span class="cell-sub">Back ${escapeHTML(formatDayMonth(b.returned_on))} • deposit ${escapeHTML(depositStatusText(b))}</span>` : ''}</td>
+          <td class="cell-actions">${b.status === 'active'
+            ? `<button type="button" class="btn btn-sm ${b.overdue ? 'btn-primary' : 'btn-secondary'} btn-record-return" data-booking-id="${escapeHTML(b.id)}" ${approved ? '' : 'disabled'}>Record return</button>`
+            : ''}</td>
         </tr>`).join('');
     } catch (err) {
       countEl.textContent = '';
-      tbody.innerHTML = `<tr><td colspan="6" class="text-center">Could not load bookings: ${escapeHTML(err.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="text-center">Could not load bookings: ${escapeHTML(err.message)}</td></tr>`;
+    }
+  },
+
+  // ---- Recording a car's return: the trip completes and the deposit is settled ----
+  openReturnModal(bookingId) {
+    const b = this.bookings.find(x => x.id === bookingId);
+    if (!b) return;
+    this.returnBookingId = b.id;
+    const perDay = Number(b.mileage_limit_km) || 0;
+    document.getElementById('return-trip-summary').innerHTML = `
+      <div class="car-head">
+        <h4>${escapeHTML(b.car_title)}</h4>
+        <span class="plate">${escapeHTML(b.car_plate)}</span>
+      </div>
+      <p class="muted">${escapeHTML(b.customer_name)} • ${escapeHTML(b.id)}</p>
+      ${routeHTML(b.pickup_location, b.start_date, b.dropoff_location, b.end_date)}
+      <p class="muted">${Number(b.days)} ${Number(b.days) === 1 ? 'day' : 'days'} paid • deposit ${formatPKR(b.security_deposit)}${perDay ? ` • ${perDay} km a day included, then ${formatPKR(b.excess_km_rate)} per km` : ''}</p>`;
+
+    const form = document.getElementById('form-return');
+    form.reset();
+    const dateInput = document.getElementById('return-date');
+    dateInput.min = b.start_date;
+    dateInput.max = karachiDate(0);
+    dateInput.value = karachiDate(0);
+    document.getElementById('return-damage').value = '0';
+    document.getElementById('return-form-error').hidden = true;
+    const submit = document.getElementById('btn-submit-return');
+    submit.disabled = false;
+    submit.textContent = 'Record return';
+    Modal.open('return-modal');
+    this.updateReturnPreview();
+  },
+
+  readReturnForm() {
+    return {
+      returned_on: document.getElementById('return-date').value,
+      km_driven: document.getElementById('return-km').value.trim(),
+      damage_charge: document.getElementById('return-damage').value.trim() || '0',
+      notes: document.getElementById('return-notes').value.trim()
+    };
+  },
+
+  scheduleReturnPreview() {
+    clearTimeout(this.returnPreviewTimer);
+    this.returnPreviewTimer = setTimeout(() => this.updateReturnPreview(), 250);
+  },
+
+  // Asks the server what this return would settle, so the owner sees the deposit outcome before saving
+  async updateReturnPreview() {
+    const bookingId = this.returnBookingId;
+    const input = this.readReturnForm();
+    const preview = document.getElementById('return-preview');
+    const params = new URLSearchParams();
+    for (const key of ['returned_on', 'km_driven', 'damage_charge']) {
+      if (input[key] !== '') params.set(key, input[key]);
+    }
+    try {
+      const s = (await API.get(`/fleet/bookings/${encodeURIComponent(bookingId)}/return-preview?${params}`)).settlement;
+      // Ignore answers for a form that has since changed
+      if (bookingId !== this.returnBookingId || JSON.stringify(this.readReturnForm()) !== JSON.stringify(input)) return;
+      const row = (label, value, cls = '') => `<div class="price-row ${cls}"><span>${escapeHTML(label)}</span><span>${value}</span></div>`;
+      const lines = [];
+      if (s.late_fee > 0) lines.push(row(`Late return, ${s.late_days} ${s.late_days === 1 ? 'day' : 'days'}`, `− ${formatPKR(s.late_fee)}`));
+      if (s.excess_km > 0) lines.push(row(`${s.excess_km} km over the ${s.allowance_km} km included`, `− ${formatPKR(s.excess_km_charge)}`));
+      if (s.damage_charge > 0) lines.push(row('Damage', `− ${formatPKR(s.damage_charge)}`));
+      preview.innerHTML = `
+        ${lines.join('') || `<p class="muted">On time${s.km_driven !== null ? ` and within the ${s.allowance_km} km included` : ''}: nothing is taken from the deposit.</p>`}
+        ${row('Deposit back to the customer', `<strong>${formatPKR(s.deposit_refund_amount)}</strong>`, 'total')}
+        ${s.amount_due > 0 ? row('Customer still owes', `<strong>${formatPKR(s.amount_due)}</strong>`) : ''}`;
+      document.getElementById('btn-submit-return').disabled = false;
+    } catch (err) {
+      if (bookingId !== this.returnBookingId) return;
+      preview.innerHTML = `<p class="availability-line bad">${escapeHTML(err.message)}</p>`;
+      document.getElementById('btn-submit-return').disabled = true;
+    }
+  },
+
+  async submitReturn() {
+    const errorEl = document.getElementById('return-form-error');
+    const submit = document.getElementById('btn-submit-return');
+    const input = this.readReturnForm();
+    const body = { returned_on: input.returned_on, damage_charge: input.damage_charge, notes: input.notes };
+    if (input.km_driven !== '') body.km_driven = input.km_driven;
+
+    submit.disabled = true;
+    submit.textContent = 'Saving…';
+    try {
+      const res = await API.post(`/fleet/bookings/${encodeURIComponent(this.returnBookingId)}/return`, body);
+      Modal.close('return-modal');
+      showToast(res.message, 'success');
+      this.returnBookingId = null;
+      await Promise.all([this.fetchAnalytics(), this.fetchCars(), this.fetchBookings()]);
+    } catch (err) {
+      errorEl.textContent = err.message;
+      errorEl.hidden = false;
+      submit.disabled = false;
+      submit.textContent = 'Record return';
     }
   },
 
@@ -197,6 +314,12 @@ const OwnerDashboardModule = {
     for (const [id, key] of Object.entries(fields)) {
       if (car && car[key] !== undefined && car[key] !== null) document.getElementById(id).value = car[key];
     }
+    // Uploaded photos and the placeholder live on this site; the link field is only for https:// photos
+    const imageInput = document.getElementById('car-image-url');
+    if (imageInput.value.startsWith('/')) imageInput.value = '';
+    document.getElementById('car-photo-hint').textContent = car && car.photo_file
+      ? 'A photo is uploaded. Choose a file to replace it (JPG, PNG or WEBP, up to 5 MB).'
+      : 'JPG, PNG or WEBP, up to 5 MB.';
     document.getElementById('car-features-input').value = car ? carFeatures(car).join(', ') : '';
     ['car-make', 'car-model', 'car-year', 'car-plate'].forEach(id => { document.getElementById(id).disabled = Boolean(car); });
     Modal.open('car-modal');
@@ -211,6 +334,13 @@ const OwnerDashboardModule = {
       errorEl.textContent = `Please check "${label ? label.textContent : 'the highlighted field'}": ${firstInvalid.validationMessage}`;
       errorEl.hidden = false;
       firstInvalid.focus();
+      return;
+    }
+
+    const photo = document.getElementById('car-photo-file').files[0] || null;
+    if (photo && photo.size > 5 * 1024 * 1024) {
+      errorEl.textContent = 'The photo must be 5 MB or smaller.';
+      errorEl.hidden = false;
       return;
     }
 
@@ -237,13 +367,23 @@ const OwnerDashboardModule = {
     const submitBtn = document.getElementById('btn-submit-car');
     submitBtn.disabled = true;
     try {
-      if (this.editingCarId) {
-        await API.put(`/fleet/cars/${encodeURIComponent(this.editingCarId)}`, body);
-        showToast('Vehicle updated.', 'success');
+      let carId = this.editingCarId;
+      if (carId) {
+        await API.put(`/fleet/cars/${encodeURIComponent(carId)}`, body);
       } else {
-        await API.post('/fleet/cars', body);
-        showToast('Vehicle published to the fleet.', 'success');
+        carId = (await API.post('/fleet/cars', body)).car.id;
+        this.editingCarId = carId; // if the photo fails below, saving again edits this car instead of adding a copy
       }
+      if (photo) {
+        const form = new FormData();
+        form.append('photo', photo);
+        try {
+          await API.post(`/fleet/cars/${encodeURIComponent(carId)}/photo`, form);
+        } catch (err) {
+          throw new Error(`The vehicle was saved, but the photo was not: ${err.message}`);
+        }
+      }
+      showToast(body.make ? 'Vehicle published to the fleet.' : 'Vehicle updated.', 'success');
       Modal.close('car-modal');
       this.loadDashboard();
       CarsModule.loadHubs();

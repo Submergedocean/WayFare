@@ -41,10 +41,11 @@ const API = {
     return this.request(endpoint, { method: 'GET' });
   },
 
-  post(endpoint, body) {
+  post(endpoint, body, headers = {}) {
     const isFormData = body instanceof FormData;
     return this.request(endpoint, {
       method: 'POST',
+      headers: { ...headers },
       body: isFormData ? body : JSON.stringify(body || {})
     });
   },
@@ -76,6 +77,14 @@ const API = {
   }
 };
 
+// A random key that lets the server recognise a repeated request (sent as Idempotency-Key).
+// getRandomValues works on plain http too, unlike crypto.randomUUID, so this also works over the local network.
+function newRequestKey() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
 // Escape untrusted values before interpolating them into HTML templates.
 // Every server- or user-supplied value rendered via innerHTML must go through this.
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -86,7 +95,16 @@ function escapeHTML(value) {
 }
 
 // Only allow https images or images served by this site; anything else (javascript:, data:, http:) gets a placeholder
-const FALLBACK_CAR_IMAGE = 'https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=900&q=80';
+const FALLBACK_CAR_IMAGE = '/assets/images/car-placeholder.svg';
+
+// A car photo that fails to load (no internet for stock photos, a removed file) shows the placeholder instead.
+// Error events don't bubble, so listen in the capture phase.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (img instanceof HTMLImageElement && img.dataset.carPhoto !== undefined && !img.src.endsWith(FALLBACK_CAR_IMAGE)) {
+    img.src = FALLBACK_CAR_IMAGE;
+  }
+}, true);
 
 function safeImageURL(url) {
   try {
@@ -125,7 +143,7 @@ const BOOKING_RULES = { maxRentalDays: 30, maxAdvanceDays: 365 };
 function bookingDatesProblem(start, end) {
   if (start < karachiDate(0)) return 'The pickup date is in the past.';
   if (end < start) return 'The return date must be on or after the pickup date.';
-  if (daysBetween(start, end) > BOOKING_RULES.maxRentalDays) return `A single rental can be at most ${BOOKING_RULES.maxRentalDays} days.`;
+  if (rentalDays(start, end) > BOOKING_RULES.maxRentalDays) return `A single rental can be at most ${BOOKING_RULES.maxRentalDays} days.`;
   if (daysBetween(karachiDate(0), start) > BOOKING_RULES.maxAdvanceDays) return `Pickup dates can be at most ${BOOKING_RULES.maxAdvanceDays} days ahead.`;
   return null;
 }
@@ -133,6 +151,17 @@ function bookingDatesProblem(start, end) {
 // Whole days between two YYYY-MM-DD dates
 function daysBetween(a, b) {
   return Math.round((new Date(`${b}T00:00:00Z`) - new Date(`${a}T00:00:00Z`)) / 86400000);
+}
+
+// Days charged for a rental: every calendar day the car is yours, pickup and return day included
+// (10 to 12 Oct is 3 days). Mirrors rentalDays() in server/services/bookingEngine.js.
+function rentalDays(start, end) {
+  return daysBetween(start, end) + 1;
+}
+
+// Last return date allowed for a pickup date (a 30-day rental ends on day 30, not day 31)
+function lastReturnDate(start) {
+  return shiftDate(start, BOOKING_RULES.maxRentalDays - 1);
 }
 
 const isISODate = value => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime());
@@ -179,12 +208,41 @@ const BOOKING_STATUS = {
   active: { label: 'On trip', tone: 'active' },
   completed: { label: 'Completed', tone: 'done' },
   cancelled: { label: 'Cancelled', tone: 'cancelled' },
-  pending_payment: { label: 'Awaiting payment', tone: 'upcoming' }
+  pending_payment: { label: 'Awaiting payment', tone: 'upcoming' },
+  overdue: { label: 'Overdue', tone: 'overdue' }
 };
 
-function bookingStatusBadge(status) {
+// Accepts a status string or a booking (a trip past its return date that hasn't been checked in shows as overdue)
+function bookingStatusBadge(statusOrBooking) {
+  const status = typeof statusOrBooking === 'object' && statusOrBooking !== null
+    ? (statusOrBooking.overdue ? 'overdue' : statusOrBooking.status)
+    : statusOrBooking;
   const info = BOOKING_STATUS[status] || { label: status, tone: 'upcoming' };
   return `<span class="trip-status tone-${info.tone}"><span class="status-dot" aria-hidden="true"></span>${escapeHTML(info.label)}</span>`;
+}
+
+// What happened to the refundable deposit, in words
+const DEPOSIT_STATUS = {
+  held: 'held until return',
+  refunded: 'refunded',
+  partially_refunded: 'partly refunded',
+  withheld: 'kept for charges'
+};
+
+function depositStatusText(b) {
+  if (b.payment_status === 'refunded') return 'refunded';
+  return DEPOSIT_STATUS[b.deposit_status] || 'held until return';
+}
+
+// Lines explaining a return settlement (late days, extra km, damage), or [] when the car came back clean.
+// Each item is [label, amount in PKR].
+function settlementLines(b) {
+  if (!b.returned_on) return [];
+  const lines = [];
+  if (Number(b.late_fee) > 0) lines.push([`Late return, ${Number(b.late_days)} ${Number(b.late_days) === 1 ? 'day' : 'days'}`, Number(b.late_fee)]);
+  if (Number(b.excess_km_charge) > 0) lines.push([`Extra ${Number(b.excess_km)} km`, Number(b.excess_km_charge)]);
+  if (Number(b.damage_charge) > 0) lines.push(['Damage', Number(b.damage_charge)]);
+  return lines;
 }
 
 // Pickup -> return drawn as a short route line (used on booking cards and receipts)

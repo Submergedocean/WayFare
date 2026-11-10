@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const config = require('../config');
@@ -30,6 +31,14 @@ const registerLimiter = rateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 20,
   message: 'Too many accounts created from this network. Please try again later.'
+});
+
+// Password changes need the current password, so limit guesses with a stolen session
+const passwordChangeLimiter = rateLimiter({
+  name: 'auth-change-password',
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Too many password change attempts. Please try again later.'
 });
 
 // Seeded accounts behind the 1-click persona switcher (passwords never leave the server)
@@ -77,7 +86,10 @@ setInterval(() => {
 }, 5 * 60 * 1000).unref();
 
 // Hash of a random string; compared against when the email is unknown (see /login)
-const DUMMY_PASSWORD_HASH = bcrypt.hashSync(require('crypto').randomBytes(16).toString('hex'), 10);
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+
+const NAME_PATTERN_BAD = /[\u0000-\u001f\u007f<>]/;
+const PHONE_PATTERN = /^\+?[0-9][0-9 ()-]{6,19}$/;
 
 // The user fields safe to return to the client
 function publicUser(user) {
@@ -92,9 +104,10 @@ function publicUser(user) {
   };
 }
 
+// tv (token version) ties the token to the user's current password; jti lets "Log out" end just this session
 function signToken(user) {
   return jwt.sign(
-    { id: user.id, email: user.email, role: user.role },
+    { id: user.id, email: user.email, role: user.role, tv: user.token_version || 0, jti: crypto.randomUUID() },
     config.jwtSecret,
     { algorithm: 'HS256', expiresIn: config.jwtExpiresIn }
   );
@@ -156,7 +169,7 @@ router.post('/register', registerLimiter, async (req, res) => {
     }
 
     const cleanName = name.trim();
-    if (cleanName.length < 2 || cleanName.length > 100 || /[\u0000-\u001f\u007f<>]/.test(cleanName)) {
+    if (cleanName.length < 2 || cleanName.length > 100 || NAME_PATTERN_BAD.test(cleanName)) {
       return res.status(400).json({ success: false, message: 'Name must be 2-100 characters without < or >.' });
     }
 
@@ -167,7 +180,7 @@ router.post('/register', registerLimiter, async (req, res) => {
     }
 
     const cleanPhone = phone.trim();
-    if (!/^\+?[0-9][0-9 ()-]{6,19}$/.test(cleanPhone)) {
+    if (!PHONE_PATTERN.test(cleanPhone)) {
       return res.status(400).json({ success: false, message: 'Enter a valid phone number, e.g. +92 300 1234567.' });
     }
 
@@ -289,6 +302,99 @@ router.get('/me', authenticate, (req, res) => {
       created_at: kyc.created_at
     } : null
   });
+});
+
+/**
+ * POST /api/auth/logout
+ * Ends this session on the server, so the token stops working even if it was copied.
+ */
+router.post('/logout', authenticate, (req, res) => {
+  if (req.auth.jti && req.auth.exp) {
+    db.revokedTokens.add(req.auth.jti, new Date(req.auth.exp * 1000).toISOString());
+  }
+  return res.json({ success: true, message: 'Signed out.' });
+});
+
+/**
+ * PUT /api/auth/profile
+ * body { name?, phone? }. The email is the sign-in name and stays fixed.
+ */
+router.put('/profile', authenticate, (req, res) => {
+  const { name, phone } = req.body || {};
+  const updates = {};
+  const errors = [];
+
+  if (name !== undefined) {
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (cleanName.length < 2 || cleanName.length > 100 || NAME_PATTERN_BAD.test(cleanName)) {
+      errors.push('Name must be 2-100 characters without < or >.');
+    } else {
+      updates.name = cleanName;
+    }
+  }
+  if (phone !== undefined) {
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    if (!PHONE_PATTERN.test(cleanPhone)) errors.push('Enter a valid phone number, e.g. +92 300 1234567.');
+    else updates.phone = cleanPhone;
+  }
+  if (errors.length > 0) return res.status(400).json({ success: false, message: errors.join(' '), errors });
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ success: false, message: 'Nothing to update. Send a name or a phone number.' });
+  }
+
+  const user = db.users.update(req.user.id, updates);
+  return res.json({ success: true, message: 'Profile updated.', user: publicUser(user) });
+});
+
+/**
+ * POST /api/auth/change-password
+ * body { current_password, new_password }. Every other session of this account ends; this one gets a new token.
+ */
+router.post('/change-password', passwordChangeLimiter, authenticate, async (req, res) => {
+  try {
+    const { current_password: currentPassword, new_password: newPassword } = req.body || {};
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || !currentPassword) {
+      return res.status(400).json({ success: false, message: 'Current and new password are required.' });
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return res.status(400).json({ success: false, message: 'The new password must be 8-128 characters.' });
+    }
+
+    const user = db.users.findById(req.user.id);
+    if (!(await bcrypt.compare(currentPassword, user.password_hash))) {
+      return res.status(400).json({ success: false, message: 'Your current password is not correct.' });
+    }
+    if (await bcrypt.compare(newPassword, user.password_hash)) {
+      return res.status(400).json({ success: false, message: 'The new password must be different from the current one.' });
+    }
+
+    const updated = db.users.update(user.id, {
+      password_hash: await bcrypt.hash(newPassword, 10),
+      token_version: (user.token_version || 0) + 1,
+      password_changed_at: new Date().toISOString()
+    });
+    try {
+      db.notifications.create({
+        user_id: user.id,
+        channel: 'ses_email',
+        recipient: user.email,
+        title: 'Your WayFare password was changed',
+        body: `Hello ${user.name}, the password for your WayFare account was just changed and other devices were signed out. If this wasn't you, contact WayFare support.`
+      });
+    } catch (err) {
+      console.error('Password change notification could not be stored:', err.message);
+    }
+
+    return res.json({
+      success: true,
+      message: 'Password changed. Other devices have been signed out.',
+      token: signToken(updated),
+      user: publicUser(updated)
+    });
+  } catch (err) {
+    console.error('Password change error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to change the password.' });
+  }
 });
 
 module.exports = router;

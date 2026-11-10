@@ -31,6 +31,15 @@ function authenticate(req, res, next) {
       });
     }
 
+    // A password change ends every older session (token_version goes up); "Log out" ends this one (its jti is revoked)
+    if ((decoded.tv || 0) !== (user.token_version || 0) || (decoded.jti && db.revokedTokens.has(decoded.jti))) {
+      return res.status(401).json({
+        success: false,
+        message: 'Your session has ended. Please sign in again.'
+      });
+    }
+    req.auth = { jti: decoded.jti || null, exp: decoded.exp || null };
+
     req.user = {
       id: user.id,
       name: user.name,

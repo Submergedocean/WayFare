@@ -14,7 +14,10 @@ const CAR_CATEGORIES = ['Sedan', 'SUV', 'Hatchback', 'Luxury'];
 const TRANSMISSIONS = ['Automatic', 'Manual'];
 const FUEL_TYPES = ['Petrol', 'Hybrid', 'Diesel', 'Electric'];
 const CAR_STATUSES = ['available', 'maintenance', 'rented'];
-const DEFAULT_CAR_IMAGE = 'https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=900&q=80';
+// Shipped with the app, so listings without a photo still look right offline
+const DEFAULT_CAR_IMAGE = '/assets/images/car-placeholder.svg';
+// Photos uploaded through POST /api/fleet/cars/:id/photo, and the placeholder
+const INTERNAL_IMAGE = /^\/api\/cars\/[A-Za-z0-9_-]{1,64}\/photo(\?v=\d{1,16})?$/;
 
 // Control characters and angle brackets have no place in names, titles or plates
 const UNSAFE_TEXT = /[\u0000-\u001f\u007f<>]/;
@@ -33,7 +36,7 @@ const CAR_RULES = {
   security_deposit: { type: 'number', label: 'Security deposit', min: 1000, max: 2000000, default: 15000 },
   location_area: { type: 'text', label: 'Location', min: 2, max: 100, required: true },
   plate_number: { type: 'plate', label: 'Plate number', min: 2, max: 20, required: true },
-  image_url: { type: 'https_url', label: 'Image URL', max: 500, default: DEFAULT_CAR_IMAGE },
+  image_url: { type: 'image_url', label: 'Image URL', max: 500, default: DEFAULT_CAR_IMAGE },
   features: { type: 'list', label: 'Features', maxItems: 20, itemMax: 40, default: [] },
   mileage_limit_km: { type: 'int', label: 'Mileage limit', min: 50, max: 2000, default: 150 },
   excess_km_rate: { type: 'number', label: 'Excess km rate', min: 1, max: 10000, default: 30 },
@@ -53,6 +56,15 @@ const MAINTENANCE_RULES = {
   cost: { type: 'number', label: 'Cost', min: 1, max: 5000000, required: true },
   service_date: { type: 'date', label: 'Service date', required: true },
   notes: { type: 'free_text', label: 'Notes', max: 1000, default: '' }
+};
+
+// Recording a car's return. returned_on defaults to today (decided by BookingEngine.recordReturn);
+// km_driven is optional because not every car's odometer is noted.
+const RETURN_RULES = {
+  returned_on: { type: 'date', label: 'Return date' },
+  km_driven: { type: 'int', label: 'Kilometres driven', min: 0, max: 100000 },
+  damage_charge: { type: 'int', label: 'Damage charge', min: 0, max: 2000000, default: 0 },
+  notes: { type: 'free_text', label: 'Notes', max: 500, default: '' }
 };
 
 function isBlank(value) {
@@ -94,8 +106,12 @@ function checkField(rule, raw) {
       return { value: raw };
     }
 
+    case 'image_url':
     case 'https_url': {
       if (typeof raw !== 'string' || raw.length > rule.max) return { error: `${label} must be a URL of at most ${rule.max} characters.` };
+      if (rule.type === 'image_url' && (raw.trim() === DEFAULT_CAR_IMAGE || INTERNAL_IMAGE.test(raw.trim()))) {
+        return { value: raw.trim() };
+      }
       let parsed;
       try {
         parsed = new URL(raw.trim());
@@ -180,9 +196,21 @@ function validateMaintenance(body) {
   return validate(MAINTENANCE_RULES, body, { mode: 'create' });
 }
 
+// Returns { returnedOn, kmDriven, damageCharge, notes } in the shape BookingEngine.recordReturn takes
+function validateReturn(body) {
+  const clean = validate(RETURN_RULES, body, { mode: 'create' });
+  return {
+    returnedOn: clean.returned_on || null,
+    kmDriven: clean.km_driven ?? null,
+    damageCharge: clean.damage_charge,
+    notes: clean.notes
+  };
+}
+
 module.exports = {
   ValidationError,
   validateNewCar,
   validateCarUpdate,
-  validateMaintenance
+  validateMaintenance,
+  validateReturn
 };

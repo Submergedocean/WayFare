@@ -78,6 +78,29 @@ Thank you for choosing WayFare!`;
   }
 
   /**
+   * Tells the customer the car's return was recorded and what happens to the deposit
+   */
+  static async sendReturnSettlement({ user, booking, car }) {
+    const rs = n => `Rs ${Number(n || 0).toLocaleString('en-US')}`;
+    const lines = [`Hello ${user.name}, the return of ${car.title} (booking ${booking.id}) was recorded on ${booking.returned_on}.`];
+    if (booking.late_days > 0) lines.push(`Late return: ${booking.late_days} day(s), ${rs(booking.late_fee)}.`);
+    if (booking.excess_km > 0) lines.push(`Extra kilometres: ${booking.excess_km} km, ${rs(booking.excess_km_charge)}.`);
+    if (booking.damage_charge > 0) lines.push(`Damage: ${rs(booking.damage_charge)}${booking.return_notes ? ` (${booking.return_notes})` : ''}.`);
+    lines.push(booking.deposit_deductions > 0
+      ? `Deposit refunded: ${rs(booking.deposit_refund_amount)} of ${rs(booking.security_deposit)}.`
+      : `Your full deposit of ${rs(booking.security_deposit)} has been refunded.`);
+    if (booking.amount_due > 0) lines.push(`Amount still due: ${rs(booking.amount_due)}. WayFare will contact you.`);
+
+    return db.notifications.create({
+      user_id: user.id,
+      channel: 'ses_email',
+      recipient: user.email,
+      title: `WayFare: car returned, deposit settled (${booking.id})`,
+      body: lines.join('\n')
+    });
+  }
+
+  /**
    * Dispatches fleet partner (owner) application decisions
    */
   static async sendOwnerApplicationNotification({ user, status, reason }) {

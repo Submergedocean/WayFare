@@ -4,10 +4,10 @@ const bcrypt = require('bcryptjs');
 const config = require('../config');
 const db = require('./index');
 
-// Delete files uploaded through the app (KYC scans); their DB records are about to be wiped
+// Delete files uploaded through the app (KYC scans, car photos); their DB records are about to be wiped
 function clearUploadedFiles() {
   let removed = 0;
-  for (const [sub, prefix] of [['kyc', 'kyc_']]) {
+  for (const [sub, prefix] of [['kyc', 'kyc_'], ['cars', 'car_']]) {
     const dir = path.join(config.uploadDir, sub);
     if (!fs.existsSync(dir)) continue;
     for (const name of fs.readdirSync(dir)) {
@@ -256,7 +256,7 @@ async function seedDatabase({ log = console.log } = {}) {
       security_deposit: 35000,
       location_area: 'Shahrah-e-Faisal / PECHS, Karachi',
       plate_number: 'CW-7731',
-      image_url: 'https://images.unsplash.com/photo-1541348263662-e0c82661210e?auto=format&fit=crop&w=900&q=80',
+      image_url: '/assets/images/car-placeholder.svg', // its stock photo link stopped working; owners upload real photos
       features: ['All Wheel Drive', 'Wireless Charger', 'Electronic Parking Brake', 'Panoramic Sunroof', 'Full Insurance Included'],
       mileage_limit_km: 180,
       excess_km_rate: 45,
@@ -297,17 +297,39 @@ async function seedDatabase({ log = console.log } = {}) {
     car_id: 'car_corolla_01',
     customer_id: 'usr_customer_01',
     start_date: '2026-10-10',
-    end_date: '2026-10-13',
+    end_date: '2026-10-12', // 10, 11 and 12 Oct: 3 calendar days
     pickup_location: 'DHA Phase 6, Karachi',
     dropoff_location: 'DHA Phase 6, Karachi',
     days: 3,
     daily_rate: 9500,
     total_price: 28500,
     security_deposit: 25000,
+    mileage_limit_km: 150,
+    excess_km_rate: 35,
     status: 'completed',
     payment_status: 'paid',
-    deposit_status: 'refunded', // trip finished, so the deposit has gone back to the customer
+    deposit_status: 'refunded',
     special_requests: 'Require baby child-seat and airport drop-off'
+  });
+
+  // The owner recorded the return: on time, within the 450 km allowance, no damage, so the full deposit went back
+  db.bookings.update(booking1.id, {
+    returned_on: '2026-10-12',
+    return_recorded_by: 'usr_owner_01',
+    return_recorded_at: '2026-10-12T15:30:00.000Z',
+    completed_at: '2026-10-12T15:30:00.000Z',
+    km_driven: 410,
+    allowance_km: 450,
+    late_days: 0,
+    late_fee: 0,
+    excess_km: 0,
+    excess_km_charge: 0,
+    damage_charge: 0,
+    deposit_deductions: 0,
+    deposit_refund_amount: 25000,
+    amount_due: 0,
+    return_notes: '',
+    deposit_refunded_at: '2026-10-12T15:30:00.000Z'
   });
 
   db.payments.create({
@@ -320,6 +342,7 @@ async function seedDatabase({ log = console.log } = {}) {
     status: 'completed',
     deposit_status: 'refunded'
   });
+  db.payments.updateByBookingId('WF-KHI-8192', { deposit_refund_amount: 25000, deposit_refunded_at: '2026-10-12T15:30:00.000Z' });
 
   // 5. Seed Maintenance Log for Owner
   db.maintenance.create({
@@ -346,7 +369,7 @@ async function seedDatabase({ log = console.log } = {}) {
     channel: 'ses_email',
     recipient: 'ahsan@wayfare.pk',
     title: 'Booking Confirmed: WF-KHI-8192',
-    body: 'Your booking for Toyota Corolla Altis Grande has been confirmed for Oct 10 - Oct 13.'
+    body: 'Your booking for Toyota Corolla Altis Grande has been confirmed for Oct 10 - Oct 12.'
   });
 
   db.notifications.create({
@@ -354,7 +377,15 @@ async function seedDatabase({ log = console.log } = {}) {
     channel: 'sns_sms',
     recipient: '+92 300 1234567',
     title: 'WayFare Pickup Alert',
-    body: 'Reminder: Your vehicle pickup is scheduled today at DHA Phase 6 hub. Booking: WF-KHI-8192.'
+    body: 'Reminder: your pickup is on Sat 10 Oct at the DHA Phase 6 hub. Booking: WF-KHI-8192.'
+  });
+
+  db.notifications.create({
+    user_id: 'usr_customer_01',
+    channel: 'ses_email',
+    recipient: 'ahsan@wayfare.pk',
+    title: 'WayFare: car returned, deposit settled (WF-KHI-8192)',
+    body: 'Hello Ahsanullah Rauf, the Toyota Corolla Altis Grande was returned on 12 Oct, on time and within the 450 km included. Your full deposit of Rs 25,000 is on its way back to you.'
   });
 
   log('✓ Sample bookings, payments, maintenance and notifications seeded');

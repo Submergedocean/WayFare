@@ -22,8 +22,8 @@ const db = require('../server/db');
 
 let baseUrl;
 
-async function request(method, urlPath, { body, token, form } = {}) {
-  const headers = {};
+async function request(method, urlPath, { body, token, form, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   let payload;
   if (form) {
@@ -243,7 +243,7 @@ async function runTests() {
 
     const bookingBody = (car, from, to) => ({ car_id: car.id, start_date: karachiDay(from), end_date: karachiDay(to), payment_method: 'card', account_last4: '4242' });
     const sameDay = await request('POST', '/api/bookings', { token: customerToken, body: bookingBody(sameDayCar, 0, 2) });
-    assert(sameDay.status === 201, 'BUG-05: a booking starting today (Karachi) is accepted');
+    assert(sameDay.status === 201 && sameDay.body.booking.status === 'active', 'BUG-05: a booking starting today (Karachi) is accepted and is on trip straight away');
 
     // 13. Cancellation rules (BUG-04)
     const customerCancelToday = await request('POST', `/api/bookings/${sameDay.body.booking.id}/cancel`, { token: customerToken });
@@ -315,19 +315,23 @@ async function runTests() {
     const badLast4 = await request('POST', '/api/bookings', { token: customerToken, body: { ...bookingBody(sameDayCar, 70, 71), account_last4: '12' } });
     assert(noPayment.status === 400 && badLast4.status === 400, 'UX-08: bookings need a real payment method and the last 4 digits');
 
-    const freshBooking = await request('POST', '/api/bookings', { token: customerToken, body: bookingBody(sameDayCar, 80, 81) });
+    const freshBooking = await request('POST', '/api/bookings', { token: customerToken, body: bookingBody(sameDayCar, 80, 81), headers: { 'Idempotency-Key': 'test-fresh-booking-0001' } });
     assert(/^WF-[2-9A-HJKMNP-Z]{8}$/.test(freshBooking.body.booking && freshBooking.body.booking.id), 'AWS-04: booking references are long random IDs (e.g. WF-7K2M9QXD)');
 
-    // Lifecycle: a trip in the past becomes completed, one spanning today becomes active
+    // Lifecycle: trips become active on the pickup day; only a recorded return completes them (BUG-26)
     const BookingEngine = require('../server/services/bookingEngine');
     const [pastCar, liveCar] = [carsList.body.cars[3], carsList.body.cars[4]];
-    const pastTrip = db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-6), end_date: karachiDay(-4), pickup_location: 'x', dropoff_location: 'x', days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'confirmed' });
-    const liveTrip = db.bookings.create({ car_id: liveCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(1), pickup_location: 'x', dropoff_location: 'x', days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'confirmed' });
+    const pastTrip = db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-6), end_date: karachiDay(-4), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
+    const liveTrip = db.bookings.create({ car_id: liveCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(1), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
     BookingEngine.refreshStatuses();
+    const pastBeforeReturn = db.bookings.findById(pastTrip.id);
+    const tripsBeforeReturn = db.cars.findById(pastCar.id).total_trips;
+    await BookingEngine.recordReturn({ bookingId: pastTrip.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(-4) });
     assert(
-      db.bookings.findById(pastTrip.id).status === 'completed' && db.bookings.findById(liveTrip.id).status === 'active' &&
-      db.cars.findById(pastCar.id).total_trips === 1,
-      'BUG-10: bookings move to active on the pickup day and completed after the return day; trip counts follow'
+      pastBeforeReturn.status === 'active' && BookingEngine.isOverdue(pastBeforeReturn) && tripsBeforeReturn === 0 &&
+      db.bookings.findById(liveTrip.id).status === 'active' &&
+      db.bookings.findById(pastTrip.id).status === 'completed' && db.cars.findById(pastCar.id).total_trips === 1,
+      'BUG-10/BUG-26: trips start on the pickup day and stay active (overdue) until the return is recorded; then they complete and count'
     );
 
     const lifecycleStats = (await request('GET', '/api/fleet/analytics', { token: ownerToken })).body.analytics;
@@ -397,12 +401,14 @@ async function runTests() {
     const limitCar = carsList.body.cars[5];
     const availabilityFor = (car, from, to) => request('GET', `/api/cars/${car.id}/availability?start_date=${karachiDay(from)}&end_date=${karachiDay(to)}`);
     const tooLong = await request('POST', '/api/bookings', { token: customerToken, body: bookingBody(limitCar, 100, 131) });
-    const longestAllowed = await availabilityFor(limitCar, 100, 100 + BookingEngine.MAX_RENTAL_DAYS);
+    const longestAllowed = await availabilityFor(limitCar, 100, 100 + BookingEngine.MAX_RENTAL_DAYS - 1); // 30 calendar days
+    const oneDayTooLong = await availabilityFor(limitCar, 100, 100 + BookingEngine.MAX_RENTAL_DAYS);
     const tooFarAhead = await availabilityFor(limitCar, BookingEngine.MAX_ADVANCE_DAYS + 1, BookingEngine.MAX_ADVANCE_DAYS + 2);
     const farthestAllowed = await availabilityFor(limitCar, BookingEngine.MAX_ADVANCE_DAYS, BookingEngine.MAX_ADVANCE_DAYS + 1);
     const decadesSearch = await request('GET', '/api/cars?start_date=2090-01-01&end_date=2099-12-31');
     assert(
       tooLong.status === 400 && /at most 30 days/.test(tooLong.body.message) && longestAllowed.status === 200 && longestAllowed.body.available === true &&
+      longestAllowed.body.pricing.days === 30 && oneDayTooLong.status === 400 &&
       tooFarAhead.status === 400 && farthestAllowed.status === 200 && decadesSearch.status === 400,
       'SEC-14: rentals longer than 30 days or more than 365 days ahead are rejected; the limits themselves are allowed'
     );
@@ -440,20 +446,23 @@ async function runTests() {
       'BUG-20: a damaged data file returns an error and is left untouched (no silent wipe); it works again once repaired'
     );
 
-    // BUG-21: the deposit is recorded as held, then refunded when the trip completes or the booking is cancelled
-    const depositTrip = db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-12), end_date: karachiDay(-10), pickup_location: 'x', dropoff_location: 'x', days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'confirmed' });
-    db.payments.create({ booking_id: depositTrip.id, amount: 2000, deposit_amount: 5000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-DEPOSIT-TEST' });
+    // BUG-21: the deposit is recorded as held, then refunded when the car is returned or the booking is cancelled
+    const depositTrip = db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-12), end_date: karachiDay(-10), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed', deposit_status: 'held' });
+    db.payments.create({ booking_id: depositTrip.id, amount: 3000, deposit_amount: 5000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-DEPOSIT-TEST' });
     const heldBefore = db.payments.findByBookingId(depositTrip.id)[0].deposit_status;
     BookingEngine.refreshStatuses();
+    const heldDuringTrip = db.bookings.findById(depositTrip.id).status === 'active' && db.bookings.findById(depositTrip.id).deposit_status === 'held';
+    await BookingEngine.recordReturn({ bookingId: depositTrip.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(-10) });
     const depositPayment = db.payments.findByBookingId(depositTrip.id)[0];
     assert(
-      heldBefore === 'held' && db.bookings.findById(depositTrip.id).deposit_status === 'refunded' &&
+      heldBefore === 'held' && heldDuringTrip && db.bookings.findById(depositTrip.id).deposit_status === 'refunded' &&
+      depositPayment.deposit_refund_amount === 5000 &&
       depositPayment.deposit_status === 'refunded' && depositPayment.status === 'completed' &&
       db.bookings.findById(liveTrip.id).deposit_status === 'held' &&
       db.payments.findByBookingId(freshBooking.body.booking.id)[0].deposit_status === 'held' &&
       db.payments.findByBookingId(futureBooking.body.booking.id).every(p => p.deposit_status === 'refunded') &&
       db.bookings.findById('WF-KHI-8192').deposit_status === 'refunded',
-      'BUG-21: deposits are held during a trip and recorded as refunded on completion or cancellation; the rental fee stays paid'
+      'BUG-21: deposits are held during a trip and refunded when the return is recorded or the booking is cancelled; the rental fee stays paid'
     );
 
     // BUG-22: per-car revenue follows the same rule as the analytics card (started or finished trips only)
@@ -510,6 +519,262 @@ async function runTests() {
       require('../server/config').host === '127.0.0.1' &&
       prodSeed.status === 1 && /Refusing to seed/.test(prodSeed.stderr) && !fs.existsSync(seededUsersFile),
       'SEC-16/SEC-19: the dev server listens on this computer only; the seed script refuses to run in production'
+    );
+
+    // 19. Third review, 2026-11-10 (Codex and Antigravity findings): BUG-25 to BUG-28, SEC-21, SEC-22, AWS-05, UX-17.
+    // These call services directly where they would need more booking or password-login requests (see the note above).
+    const NotificationService = require('../server/services/notificationService');
+    const { acquireDataLock, assertNoSeededPasswords } = require('../server/services/startupChecks');
+    const bcrypt = require('bcryptjs');
+    const serviceBooking = (car, from, to, extra = {}) => BookingEngine.createBooking({
+      carId: car.id, customerId: 'usr_customer_01', startDate: karachiDay(from), endDate: karachiDay(to),
+      paymentMethod: 'card', accountLast4: '4242', ...extra
+    });
+    const engineCar = carsList.body.cars[6];
+
+    // BUG-25: a booking whose confirmation message fails still stands, with its payment recorded
+    const realSend = NotificationService.sendBookingConfirmation;
+    NotificationService.sendBookingConfirmation = async () => { throw new Error('mail server down'); };
+    console.error = quiet;
+    let noMailBooking = null;
+    try {
+      noMailBooking = await serviceBooking(engineCar, 200, 201);
+    } catch (err) {
+      noMailBooking = null;
+    } finally {
+      NotificationService.sendBookingConfirmation = realSend;
+      console.error = realConsoleError;
+    }
+    assert(
+      noMailBooking && noMailBooking.booking.status === 'confirmed' && noMailBooking.booking.payment_status === 'paid' &&
+      db.payments.findByBookingId(noMailBooking.booking.id)[0].status === 'completed',
+      'BUG-25: if the confirmation email fails, the booking still stands as confirmed and paid (no error, no double booking on retry)'
+    );
+
+    // BUG-25: the same Idempotency-Key returns the first booking instead of a second one or a 409
+    const replay = await serviceBooking(sameDayCar, 80, 81, { idempotencyKey: 'test-fresh-booking-0001' });
+    let keyReuse = null;
+    try {
+      await serviceBooking(sameDayCar, 82, 83, { idempotencyKey: 'test-fresh-booking-0001' });
+    } catch (err) {
+      keyReuse = err;
+    }
+    assert(
+      freshBooking.status === 201 && db.bookings.findById(freshBooking.body.booking.id).idempotency_key === 'test-fresh-booking-0001' &&
+      replay.replayed === true && replay.booking.id === freshBooking.body.booking.id &&
+      db.bookings.list({}).filter(b => b.idempotency_key === 'test-fresh-booking-0001').length === 1 &&
+      keyReuse && keyReuse.status === 422,
+      'BUG-25: a repeated booking request (same Idempotency-Key) returns the original booking; reusing a key for other dates is refused'
+    );
+
+    // BUG-25: if the payment can't be recorded, the booking is cancelled and the car freed; a retry then succeeds
+    const realPaymentCreate = db.payments.create;
+    db.payments.create = () => { throw new Error('disk full'); };
+    let paymentError = null;
+    try {
+      await serviceBooking(engineCar, 210, 211, { idempotencyKey: 'test-payment-failure-01' });
+    } catch (err) {
+      paymentError = err;
+    } finally {
+      db.payments.create = realPaymentCreate;
+    }
+    const failedAttempt = db.bookings.list({}).find(b => b.idempotency_key === 'test-payment-failure-01');
+    const freedAfterFailure = BookingEngine.isCarAvailable(engineCar.id, karachiDay(210), karachiDay(211)).available;
+    const retryAfterFailure = await serviceBooking(engineCar, 210, 211, { idempotencyKey: 'test-payment-failure-01' });
+    assert(
+      paymentError && failedAttempt && failedAttempt.status === 'cancelled' && failedAttempt.payment_status === 'failed' && freedAfterFailure &&
+      retryAfterFailure.replayed === false && retryAfterFailure.booking.status === 'confirmed',
+      'BUG-25: a booking whose payment fails is cancelled at once (the car is free again) and the retry books normally'
+    );
+
+    // BUG-25: a booking left waiting for payment (server stopped mid-booking) stops blocking the car after 15 minutes
+    const stuck = db.bookings.create({ car_id: engineCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(220), end_date: karachiDay(221), days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'pending_payment', payment_status: 'pending' });
+    const blockedWhilePending = !BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221)).available;
+    db.bookings.update(stuck.id, { created_at: new Date(Date.now() - BookingEngine.PENDING_PAYMENT_TIMEOUT_MS - 60000).toISOString() });
+    BookingEngine.refreshStatuses();
+    assert(
+      blockedWhilePending && db.bookings.findById(stuck.id).status === 'cancelled' &&
+      BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221)).available,
+      'BUG-25: a booking stuck waiting for payment is cancelled after 15 minutes and the car is free again'
+    );
+
+    // BUG-28: price and reservation cover the same calendar days (pickup and return day included)
+    const threeDayQuote = await availabilityFor(engineCar, 230, 232);
+    const oneDayQuote = await availabilityFor(engineCar, 230, 230);
+    const calendarBooking = await serviceBooking(engineCar, 240, 242);
+    const aiThreeDays = await request('POST', '/api/ai/chat', { body: { message: 'cheapest car for 3 days from tomorrow' } });
+    const aiDates = aiThreeDays.body.data && aiThreeDays.body.data.dates;
+    assert(
+      threeDayQuote.body.pricing.days === 3 && threeDayQuote.body.pricing.total_rental === 3 * engineCar.daily_rate &&
+      oneDayQuote.body.pricing.days === 1 &&
+      calendarBooking.booking.days === 3 && calendarBooking.booking.total_price === 3 * engineCar.daily_rate &&
+      !BookingEngine.isCarAvailable(engineCar.id, karachiDay(242), karachiDay(242)).available &&
+      BookingEngine.isCarAvailable(engineCar.id, karachiDay(243), karachiDay(243)).available &&
+      aiDates && BookingEngine.rentalDays(aiDates.start, aiDates.end) === 3,
+      'BUG-28: 10-12 Oct is charged as 3 days and reserves exactly those 3 days; the assistant counts days the same way'
+    );
+
+    // BUG-27: a zero deposit stays zero (only a missing deposit uses the default)
+    const zeroDeposit = BookingEngine.priceFor({ daily_rate: 4000, security_deposit: 0 }, 2);
+    const missingDeposit = BookingEngine.priceFor({ daily_rate: 4000 }, 2);
+    const noDepositSettlement = BookingEngine.settlementFor({ start_date: karachiDay(-3), end_date: karachiDay(-2), days: 2, daily_rate: 4000, security_deposit: 0, mileage_limit_km: 100, excess_km_rate: 20 }, { returnedOn: karachiDay(-2), kmDriven: 250, damageCharge: 0 });
+    assert(
+      zeroDeposit.refundableDeposit === 0 && zeroDeposit.grandTotal === 8000 && missingDeposit.refundableDeposit === BookingEngine.DEFAULT_SECURITY_DEPOSIT &&
+      noDepositSettlement.amount_due === 1000 && noDepositSettlement.deposit_refund_amount === 0,
+      'BUG-27: a Rs 0 deposit is kept as Rs 0 (not replaced by Rs 15,000); charges beyond the deposit become an amount due'
+    );
+
+    // BUG-26: an overdue car blocks today's bookings, shows as overdue, and the owner records the return with a settlement
+    const returnCar = (await request('POST', '/api/fleet/cars', { token: ownerToken, body: { ...carBody, title: 'Return Test Car', plate_number: 'TST-RET', daily_rate: 5000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25 } })).body.car;
+    const overdueTrip = db.bookings.create({ car_id: returnCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-5), end_date: karachiDay(-2), pickup_location: 'x', dropoff_location: 'x', days: 4, daily_rate: 5000, total_price: 20000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25, status: 'confirmed', payment_status: 'paid', deposit_status: 'held' });
+    db.payments.create({ booking_id: overdueTrip.id, amount: 20000, deposit_amount: 20000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-OVERDUE-TEST' });
+    BookingEngine.refreshStatuses();
+    const todayQuote = await availabilityFor(returnCar, 0, 0);
+    const tomorrowQuote = await availabilityFor(returnCar, 1, 1);
+    const overdueRow = (await request('GET', '/api/fleet/bookings', { token: ownerToken })).body.bookings.find(b => b.id === overdueTrip.id);
+    const overdueStats = (await request('GET', '/api/fleet/analytics', { token: ownerToken })).body.analytics;
+    const overdueOverview = (await request('GET', '/api/admin/overview', { token: adminToken })).body.stats;
+    const removeWhileOut = await request('DELETE', `/api/fleet/cars/${returnCar.id}`, { token: ownerToken });
+    assert(
+      todayQuote.body.available === false && /not been returned/.test(todayQuote.body.reason) && tomorrowQuote.body.available === true &&
+      overdueRow && overdueRow.overdue === true && !('idempotency_key' in overdueRow) &&
+      overdueStats.overdue_trips >= 1 && overdueOverview.overdue_bookings >= 1 && removeWhileOut.status === 409,
+      'BUG-26: a car past its return date without a recorded return blocks today, is flagged overdue, and cannot be removed'
+    );
+
+    const returnPath = `/api/fleet/bookings/${overdueTrip.id}/return`;
+    const preview = await request('GET', `/api/fleet/bookings/${overdueTrip.id}/return-preview?km_driven=1000&damage_charge=1000`, { token: ownerToken });
+    const stillActiveAfterPreview = db.bookings.findById(overdueTrip.id).status === 'active'; // a preview saves nothing
+    const strangerReturn = await request('POST', returnPath, { token: newOwner.body.token, body: {} });
+    const badKm = await request('POST', returnPath, { token: ownerToken, body: { km_driven: -5 } });
+    const futureReturn = await request('POST', returnPath, { token: ownerToken, body: { returned_on: karachiDay(1) } });
+    const notStarted = await request('POST', `/api/fleet/bookings/${freshBooking.body.booking.id}/return`, { token: ownerToken, body: {} });
+    const recorded = await request('POST', returnPath, { token: ownerToken, body: { km_driven: 500, damage_charge: 0, notes: 'Fuel full' } });
+    const recordedAgain = await request('POST', returnPath, { token: ownerToken, body: {} });
+    const settledPayment = db.payments.findByBookingId(overdueTrip.id)[0];
+    const settledStats = (await request('GET', '/api/fleet/analytics', { token: ownerToken })).body.analytics;
+    const freeAfterReturn = await availabilityFor(returnCar, 0, 0);
+    const settlementNote = db.notifications.list({ user_id: 'usr_customer_01' }).find(n => n.body.includes(overdueTrip.id) && /deposit/i.test(n.title));
+    const p = preview.body.settlement || {};
+    const r = recorded.body.settlement || {};
+    assert(
+      // preview: 2 late days (Rs 10,000), 6 days held x 100 km = 600 km included, 400 km extra (Rs 10,000), damage Rs 1,000
+      preview.status === 200 && p.late_days === 2 && p.late_fee === 10000 && p.allowance_km === 600 && p.excess_km_charge === 10000 &&
+      p.deposit_refund_amount === 0 && p.amount_due === 1000 && p.deposit_status === 'withheld' &&
+      stillActiveAfterPreview &&
+      strangerReturn.status === 404 && badKm.status === 400 && futureReturn.status === 400 && notStarted.status === 409 &&
+      recorded.status === 200 && r.late_fee === 10000 && r.excess_km === 0 && r.deposit_refund_amount === 10000 && r.deposit_status === 'partially_refunded' &&
+      recorded.body.booking.status === 'completed' && recorded.body.booking.return_notes === 'Fuel full' && recordedAgain.status === 409 &&
+      settledPayment.deposit_status === 'partially_refunded' && settledPayment.deposit_refund_amount === 10000 &&
+      db.cars.findById(returnCar.id).total_trips === 1 && freeAfterReturn.body.available === true &&
+      settledStats.extra_charges_pkr >= 10000 && Boolean(settlementNote),
+      'BUG-26: recording a return settles late days, extra km and damage against the deposit, completes the trip and frees the car'
+    );
+
+    // SEC-21: production refuses demo mode and the published demo passwords
+    const { spawnSync: spawnCheck } = require('child_process');
+    const prodDemo = spawnCheck(process.execPath, ['-e', "require('./server/config')"], {
+      cwd: path.join(__dirname, '..'),
+      env: { ...process.env, NODE_ENV: 'production', DEMO_MODE: 'true', JWT_SECRET: crypto.randomBytes(48).toString('hex') },
+      encoding: 'utf-8'
+    });
+    let seededPasswordError = null;
+    try {
+      assertNoSeededPasswords({ isProduction: true });
+    } catch (err) {
+      seededPasswordError = err;
+    }
+    let devCheckError = null;
+    try {
+      assertNoSeededPasswords({ isProduction: false });
+    } catch (err) {
+      devCheckError = err;
+    }
+    assert(
+      prodDemo.status !== 0 && /DEMO_MODE=true/.test(prodDemo.stderr) &&
+      seededPasswordError && /admin@wayfare\.pk/.test(seededPasswordError.message) && devCheckError === null,
+      'SEC-21: production refuses to start with demo mode on, or while the seeded accounts keep the README password'
+    );
+
+    // AWS-05: only one server process can use a data folder; a lock left by a crashed server is replaced
+    const lockDir = path.join(tempRoot, 'lock-test');
+    const releaseLock = acquireDataLock(lockDir);
+    const lockFile = path.join(lockDir, '.server.lock');
+    const heldByUs = JSON.parse(fs.readFileSync(lockFile, 'utf-8')).pid === process.pid;
+    const secondServer = spawnCheck(process.execPath, ['-e', "require('./server/services/startupChecks').acquireDataLock(process.argv[1])", lockDir], {
+      cwd: path.join(__dirname, '..'), env: { ...process.env }, encoding: 'utf-8'
+    });
+    releaseLock();
+    const releasedCleanly = !fs.existsSync(lockFile);
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: 2147483646, started_at: '2026-01-01T00:00:00.000Z' })); // a process that no longer exists
+    const releaseStale = acquireDataLock(lockDir);
+    const tookOverStale = JSON.parse(fs.readFileSync(lockFile, 'utf-8')).pid === process.pid;
+    releaseStale();
+    assert(
+      heldByUs && secondServer.status !== 0 && /already using the data folder/.test(secondServer.stderr) && releasedCleanly && tookOverStale,
+      'AWS-05: a second server on the same data folder is refused; the lock is released on exit and a stale lock is replaced'
+    );
+
+    // SEC-22: profile edits, password change (ends other sessions) and server-side sign-out
+    const borrowerToken = cnicBorrower.body.token;
+    const renamed = await request('PUT', '/api/auth/profile', { token: borrowerToken, body: { name: 'CNIC Borrower Renamed', phone: '+92 301 1111111' } });
+    const badName = await request('PUT', '/api/auth/profile', { token: borrowerToken, body: { name: '<b>x</b>' } });
+    const wrongCurrent = await request('POST', '/api/auth/change-password', { token: borrowerToken, body: { current_password: 'not-it-123', new_password: 'brandnew123' } });
+    const tooShort = await request('POST', '/api/auth/change-password', { token: borrowerToken, body: { current_password: 'secret123', new_password: 'short' } });
+    const changed = await request('POST', '/api/auth/change-password', { token: borrowerToken, body: { current_password: 'secret123', new_password: 'brandnew123' } });
+    const oldTokenAfter = await request('GET', '/api/auth/me', { token: borrowerToken });
+    const newTokenAfter = await request('GET', '/api/auth/me', { token: changed.body.token });
+    const storedUser = db.users.findById(cnicBorrower.body.user.id);
+    assert(
+      renamed.status === 200 && renamed.body.user.name === 'CNIC Borrower Renamed' && renamed.body.user.phone === '+92 301 1111111' &&
+      badName.status === 400 && wrongCurrent.status === 400 && tooShort.status === 400 &&
+      changed.status === 200 && oldTokenAfter.status === 401 && newTokenAfter.status === 200 &&
+      bcrypt.compareSync('brandnew123', storedUser.password_hash) &&
+      db.notifications.list({ user_id: storedUser.id }).some(n => /password was changed/.test(n.title)),
+      'SEC-22: users can edit their name and phone and change their password; the change signs out every other session'
+    );
+
+    const sessionA = (await request('POST', '/api/auth/demo-login', { body: { role: 'customer' } })).body.token;
+    const sessionB = (await request('POST', '/api/auth/demo-login', { body: { role: 'customer' } })).body.token;
+    const signOut = await request('POST', '/api/auth/logout', { token: sessionA });
+    const aAfter = await request('GET', '/api/auth/me', { token: sessionA });
+    const bAfter = await request('GET', '/api/auth/me', { token: sessionB });
+    assert(
+      signOut.status === 200 && aAfter.status === 401 && bAfter.status === 200,
+      'SEC-22: "Log out" ends that session on the server (the token stops working) without signing out other devices'
+    );
+
+    // UX-17: owners upload a photo of the actual car; the placeholder ships with the app
+    const photoForm = (buffer, name = 'car.png', type = 'image/png') => {
+      const form = new FormData();
+      form.append('photo', new Blob([buffer], { type }), name);
+      return form;
+    };
+    const carPhotoDir = path.join(process.env.UPLOAD_DIR, 'cars');
+    const countPhotos = () => (fs.existsSync(carPhotoDir) ? fs.readdirSync(carPhotoDir).length : 0);
+    const placeholder = await request('GET', returnCar.image_url);
+    const uploadPhoto = await request('POST', `/api/fleet/cars/${returnCar.id}/photo`, { token: ownerToken, form: photoForm(PNG_1x1) });
+    const servedPhoto = await fetch(`${baseUrl}/api/cars/${returnCar.id}/photo`);
+    const servedBytes = Buffer.from(await servedPhoto.arrayBuffer());
+    const photosAfterUpload = countPhotos();
+    const fakePhoto = await request('POST', `/api/fleet/cars/${returnCar.id}/photo`, { token: ownerToken, form: photoForm(Buffer.from('not an image')) });
+    const pdfPhoto = await request('POST', `/api/fleet/cars/${returnCar.id}/photo`, { token: ownerToken, form: photoForm(Buffer.from('%PDF-1.4'), 'car.pdf', 'application/pdf') });
+    const strangerPhoto = await request('POST', `/api/fleet/cars/${returnCar.id}/photo`, { token: newOwner.body.token, form: photoForm(PNG_1x1) });
+    await new Promise(resolve => setTimeout(resolve, 100)); // rejected files are deleted asynchronously
+    const photosAfterRejects = countPhotos();
+    const keepPhoto = await request('PUT', `/api/fleet/cars/${returnCar.id}`, { token: ownerToken, body: { image_url: uploadPhoto.body.car && uploadPhoto.body.car.image_url } });
+    const badInternal = await request('PUT', `/api/fleet/cars/${returnCar.id}`, { token: ownerToken, body: { image_url: '/uploads/kyc/sample-cnic.png' } });
+    const switchToLink = await request('PUT', `/api/fleet/cars/${returnCar.id}`, { token: ownerToken, body: { image_url: 'https://example.com/car.jpg' } });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const photoGone = await request('GET', `/api/cars/${returnCar.id}/photo`);
+    assert(
+      returnCar.image_url === '/assets/images/car-placeholder.svg' && placeholder.status === 200 &&
+      uploadPhoto.status === 200 && /^\/api\/cars\/[^/]+\/photo\?v=\d+$/.test(uploadPhoto.body.car.image_url) &&
+      servedPhoto.status === 200 && servedPhoto.headers.get('content-type') === 'image/png' && servedBytes.equals(PNG_1x1) &&
+      fakePhoto.status === 400 && pdfPhoto.status === 400 && strangerPhoto.status === 403 && photosAfterRejects === photosAfterUpload &&
+      keepPhoto.status === 200 && keepPhoto.body.car.photo_file && badInternal.status === 400 &&
+      switchToLink.status === 200 && !switchToLink.body.car.photo_file && photoGone.status === 404 && countPhotos() === 0,
+      'UX-17: owners can upload a real photo (images only, content-checked, owner only); switching to a link removes the old file'
     );
 
     // 18. Isolation
