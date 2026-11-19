@@ -117,7 +117,7 @@ function signToken(user) {
  * GET /api/auth/config
  * Public client configuration (whether the demo persona switcher is enabled)
  */
-router.get('/config', (req, res) => {
+router.get('/config', async (req, res) => {
   return res.json({
     success: true,
     demo_mode: config.demoMode,
@@ -130,7 +130,7 @@ router.get('/config', (req, res) => {
  * POST /api/auth/demo-login
  * Body: { role: 'customer' | 'owner' | 'admin' }. Only available when DEMO_MODE is enabled.
  */
-router.post('/demo-login', demoLoginLimiter, (req, res) => {
+router.post('/demo-login', demoLoginLimiter, async (req, res) => {
   if (!config.demoMode) {
     return res.status(404).json({ success: false, message: 'Demo login is disabled on this deployment.' });
   }
@@ -141,7 +141,7 @@ router.post('/demo-login', demoLoginLimiter, (req, res) => {
     return res.status(400).json({ success: false, message: "role must be 'customer', 'owner' or 'admin'." });
   }
 
-  const user = db.users.findByEmail(email);
+  const user = await db.users.findByEmail(email);
   if (!user) {
     return res.status(404).json({ success: false, message: 'Demo account not found. Run `npm run seed` first.' });
   }
@@ -189,7 +189,7 @@ router.post('/register', registerLimiter, async (req, res) => {
     }
 
     // Check duplicate
-    const existing = db.users.findByEmail(email);
+    const existing = await db.users.findByEmail(email);
     if (existing) {
       return res.status(409).json({
         success: false,
@@ -200,16 +200,27 @@ router.post('/register', registerLimiter, async (req, res) => {
     const password_hash = await bcrypt.hash(password, 10);
     const validRole = ['customer', 'owner'].includes(role) ? role : 'customer';
 
-    const newUser = db.users.create({
-      name: cleanName,
-      email,
-      password_hash,
-      phone: cleanPhone,
-      role: validRole,
-      kyc_status: 'not_submitted',
-      // New fleet owners must be approved by an admin before they can list cars
-      owner_status: validRole === 'owner' ? 'pending' : undefined
+    // Hashing takes a moment, so the email is checked again together with the save: two sign-ups with the same
+    // email at the same moment can't both succeed
+    const newUser = await db.withTransaction(async () => {
+      if (await db.users.findByEmail(email)) return null;
+      return db.users.create({
+        name: cleanName,
+        email,
+        password_hash,
+        phone: cleanPhone,
+        role: validRole,
+        kyc_status: 'not_submitted',
+        // New fleet owners must be approved by an admin before they can list cars
+        owner_status: validRole === 'owner' ? 'pending' : undefined
+      });
     });
+    if (!newUser) {
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this email address already exists.'
+      });
+    }
 
     const token = signToken(newUser);
 
@@ -248,7 +259,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     }
 
     // Always run bcrypt, even for unknown emails, so response time doesn't reveal which emails are registered
-    const user = db.users.findByEmail(email);
+    const user = await db.users.findByEmail(email);
     const match = await bcrypt.compare(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
     if (!user || !match) {
       recordFailedLogin(email);
@@ -273,13 +284,13 @@ router.post('/login', loginLimiter, async (req, res) => {
 /**
  * GET /api/auth/me
  */
-router.get('/me', authenticate, (req, res) => {
-  const user = db.users.findById(req.user.id);
+router.get('/me', authenticate, async (req, res) => {
+  const user = await db.users.findById(req.user.id);
   if (!user) {
     return res.status(404).json({ success: false, message: 'User not found.' });
   }
 
-  const kyc = db.kyc.findByUserId(user.id);
+  const kyc = await db.kyc.findByUserId(user.id);
 
   return res.json({
     success: true,
@@ -308,9 +319,9 @@ router.get('/me', authenticate, (req, res) => {
  * POST /api/auth/logout
  * Ends this session on the server, so the token stops working even if it was copied.
  */
-router.post('/logout', authenticate, (req, res) => {
+router.post('/logout', authenticate, async (req, res) => {
   if (req.auth.jti && req.auth.exp) {
-    db.revokedTokens.add(req.auth.jti, new Date(req.auth.exp * 1000).toISOString());
+    await db.revokedTokens.add(req.auth.jti, new Date(req.auth.exp * 1000).toISOString());
   }
   return res.json({ success: true, message: 'Signed out.' });
 });
@@ -319,7 +330,7 @@ router.post('/logout', authenticate, (req, res) => {
  * PUT /api/auth/profile
  * body { name?, phone? }. The email is the sign-in name and stays fixed.
  */
-router.put('/profile', authenticate, (req, res) => {
+router.put('/profile', authenticate, async (req, res) => {
   const { name, phone } = req.body || {};
   const updates = {};
   const errors = [];
@@ -342,7 +353,8 @@ router.put('/profile', authenticate, (req, res) => {
     return res.status(400).json({ success: false, message: 'Nothing to update. Send a name or a phone number.' });
   }
 
-  const user = db.users.update(req.user.id, updates);
+  const user = await db.users.update(req.user.id, updates);
+  if (!user) return res.status(401).json({ success: false, message: 'Your session has ended. Please sign in again.' });
   return res.json({ success: true, message: 'Profile updated.', user: publicUser(user) });
 });
 
@@ -360,7 +372,8 @@ router.post('/change-password', passwordChangeLimiter, authenticate, async (req,
       return res.status(400).json({ success: false, message: 'The new password must be 8-128 characters.' });
     }
 
-    const user = db.users.findById(req.user.id);
+    const user = await db.users.findById(req.user.id);
+    if (!user) return res.status(401).json({ success: false, message: 'Your session has ended. Please sign in again.' });
     if (!(await bcrypt.compare(currentPassword, user.password_hash))) {
       return res.status(400).json({ success: false, message: 'Your current password is not correct.' });
     }
@@ -368,13 +381,23 @@ router.post('/change-password', passwordChangeLimiter, authenticate, async (req,
       return res.status(400).json({ success: false, message: 'The new password must be different from the current one.' });
     }
 
-    const updated = db.users.update(user.id, {
-      password_hash: await bcrypt.hash(newPassword, 10),
-      token_version: (user.token_version || 0) + 1,
-      password_changed_at: new Date().toISOString()
+    // Hashing is slow, so it runs before the transaction. Inside it the user is read again: if the password
+    // changed in the meantime (another request), the check above no longer holds and this change is refused.
+    const newHash = await bcrypt.hash(newPassword, 10);
+    const updated = await db.withTransaction(async () => {
+      const current = await db.users.findById(user.id);
+      if (!current || current.password_hash !== user.password_hash) return null;
+      return db.users.update(user.id, {
+        password_hash: newHash,
+        token_version: (current.token_version || 0) + 1,
+        password_changed_at: new Date().toISOString()
+      });
     });
+    if (!updated) {
+      return res.status(409).json({ success: false, message: 'Your password was just changed from another session. Sign in again.' });
+    }
     try {
-      db.notifications.create({
+      await db.notifications.create({
         user_id: user.id,
         channel: 'ses_email',
         recipient: user.email,

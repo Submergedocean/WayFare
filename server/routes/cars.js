@@ -13,7 +13,7 @@ const router = express.Router();
 // Query values can arrive as arrays (?a=1&a=2); only plain strings are accepted
 const queryString = value => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined);
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const [category, transmission, max_price, location_area, search, start_date, end_date] =
       ['category', 'transmission', 'max_price', 'location_area', 'search', 'start_date', 'end_date'].map(k => queryString(req.query[k]));
@@ -31,7 +31,7 @@ router.get('/', (req, res) => {
       }
     }
 
-    let cars = db.cars.list({
+    let cars = await db.cars.list({
       category,
       transmission,
       max_price,
@@ -42,7 +42,11 @@ router.get('/', (req, res) => {
 
     // If a date range is given, filter out cars with conflicting bookings
     if (range) {
-      cars = cars.filter(car => BookingEngine.isCarAvailable(car.id, range.startStr, range.endStr).available);
+      const free = [];
+      for (const car of cars) {
+        if ((await BookingEngine.isCarAvailable(car.id, range.startStr, range.endStr)).available) free.push(car);
+      }
+      cars = free;
     }
 
     return res.json({
@@ -59,15 +63,15 @@ router.get('/', (req, res) => {
 /**
  * GET /api/cars/:id
  */
-router.get('/:id', (req, res) => {
+router.get('/:id', async (req, res) => {
   try {
-    const car = db.cars.findById(req.params.id);
+    const car = await db.cars.findById(req.params.id);
     if (!car) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
 
     // Owner details (public info only)
-    const owner = db.users.findById(car.owner_id);
+    const owner = await db.users.findById(car.owner_id);
 
     return res.json({
       success: true,
@@ -85,7 +89,7 @@ router.get('/:id', (req, res) => {
 /**
  * GET /api/cars/:id/availability?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
  */
-router.get('/:id/availability', (req, res) => {
+router.get('/:id/availability', async (req, res) => {
   try {
     const { start_date, end_date } = req.query;
     if (!start_date || !end_date) {
@@ -96,9 +100,9 @@ router.get('/:id/availability', (req, res) => {
     }
 
     const { startStr, endStr, days } = BookingEngine.validateDates(start_date, end_date);
-    const availability = BookingEngine.isCarAvailable(req.params.id, startStr, endStr);
+    const availability = await BookingEngine.isCarAvailable(req.params.id, startStr, endStr);
 
-    const car = db.cars.findById(req.params.id);
+    const car = await db.cars.findById(req.params.id);
     if (!car) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
@@ -130,8 +134,8 @@ router.get('/:id/availability', (req, res) => {
  * GET /api/cars/:id/photo
  * The photo the owner uploaded for this car (public, like the listing itself)
  */
-router.get('/:id/photo', (req, res) => {
-  const car = db.cars.findById(req.params.id);
+router.get('/:id/photo', async (req, res) => {
+  const car = await db.cars.findById(req.params.id);
   if (!car || !car.photo_file) {
     return res.status(404).json({ success: false, message: 'This car has no uploaded photo.' });
   }

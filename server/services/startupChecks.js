@@ -67,12 +67,13 @@ function acquireDataLock(dataDir) {
 /**
  * In production, refuses to start while any seeded demo account can still be opened with the published password.
  */
-function assertNoSeededPasswords({ isProduction }) {
+async function assertNoSeededPasswords({ isProduction }) {
   if (!isProduction) return;
-  const exposed = SEEDED_ACCOUNTS
-    .map(email => db.users.findByEmail(email))
-    .filter(user => user && user.password_hash && bcrypt.compareSync(SEEDED_PASSWORD, user.password_hash))
-    .map(user => user.email);
+  const exposed = [];
+  for (const email of SEEDED_ACCOUNTS) {
+    const user = await db.users.findByEmail(email);
+    if (user && user.password_hash && bcrypt.compareSync(SEEDED_PASSWORD, user.password_hash)) exposed.push(user.email);
+  }
   if (exposed.length > 0) {
     throw new Error(`[startup] Refusing to start in production: ${exposed.join(', ')} still use the demo password from the README. ` +
       'Change those passwords first (run the app without NODE_ENV=production, sign in, Account → Change password), ' +

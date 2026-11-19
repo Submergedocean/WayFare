@@ -103,7 +103,7 @@ async function runTests() {
 
   try {
     // 0. Seed script
-    assert(db.users.list().length === 4 && db.cars.list().length === 8, 'Seeding twice leaves exactly 4 users and 8 cars (no duplicates)');
+    assert((await db.users.list()).length === 4 && (await db.cars.list()).length === 8, 'Seeding twice leaves exactly 4 users and 8 cars (no duplicates)');
 
     // 1. Health check
     const health = await request('GET', '/api/health');
@@ -250,14 +250,14 @@ async function runTests() {
     const adminCancelToday = await request('POST', `/api/bookings/${sameDay.body.booking.id}/cancel`, { token: adminToken });
     assert(customerCancelToday.status === 400 && adminCancelToday.status === 200, 'BUG-04: customer cannot cancel on pickup day; admin can');
 
-    const tripsBefore = db.cars.findById(cancelCar.id).total_trips;
+    const tripsBefore = (await db.cars.findById(cancelCar.id)).total_trips;
     const futureBooking = await request('POST', '/api/bookings', { token: customerToken, body: bookingBody(cancelCar, 40, 42) });
     const cancelFuture = await request('POST', `/api/bookings/${futureBooking.body.booking.id}/cancel`, { token: customerToken });
-    const refundedPayments = db.payments.findByBookingId(futureBooking.body.booking.id);
+    const refundedPayments = await db.payments.findByBookingId(futureBooking.body.booking.id);
     assert(
       cancelFuture.status === 200 && cancelFuture.body.booking.payment_status === 'refunded' &&
       refundedPayments.length > 0 && refundedPayments.every(p => p.status === 'refunded') &&
-      db.cars.findById(cancelCar.id).total_trips === tripsBefore,
+      (await db.cars.findById(cancelCar.id)).total_trips === tripsBefore,
       'BUG-04: cancelling a future booking refunds the payment record and restores the trip count'
     );
 
@@ -279,7 +279,7 @@ async function runTests() {
       !ownerCarsAfter.body.cars.some(c => c.id === cancelCar.id) &&
       availAfter.body.available === false &&
       deleteAgain.status === 404 &&
-      db.bookings.list({ car_id: cancelCar.id }).length >= 2,
+      (await db.bookings.list({ car_id: cancelCar.id })).length >= 2,
       'BUG-03: removed car disappears from catalog and fleet, cannot be booked, and its booking history is kept'
     );
 
@@ -291,7 +291,7 @@ async function runTests() {
       adminAnalytics.body.analytics.scope === 'platform' &&
       adminAnalytics.body.analytics.total_vehicles === overviewNow.body.stats.total_vehicles &&
       adminAnalytics.body.analytics.total_vehicles > 0 &&
-      adminMaintenance.body.records.length === db.maintenance.list().length,
+      adminMaintenance.body.records.length === (await db.maintenance.list()).length,
       'BUG-06: admin fleet analytics and service log cover the whole platform'
     );
 
@@ -321,16 +321,16 @@ async function runTests() {
     // Lifecycle: trips become active on the pickup day; only a recorded return completes them (BUG-26)
     const BookingEngine = require('../server/services/bookingEngine');
     const [pastCar, liveCar] = [carsList.body.cars[3], carsList.body.cars[4]];
-    const pastTrip = db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-6), end_date: karachiDay(-4), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
-    const liveTrip = db.bookings.create({ car_id: liveCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(1), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
-    BookingEngine.refreshStatuses();
-    const pastBeforeReturn = db.bookings.findById(pastTrip.id);
-    const tripsBeforeReturn = db.cars.findById(pastCar.id).total_trips;
+    const pastTrip = await db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-6), end_date: karachiDay(-4), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
+    const liveTrip = await db.bookings.create({ car_id: liveCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(1), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
+    await BookingEngine.refreshStatuses();
+    const pastBeforeReturn = await db.bookings.findById(pastTrip.id);
+    const tripsBeforeReturn = (await db.cars.findById(pastCar.id)).total_trips;
     await BookingEngine.recordReturn({ bookingId: pastTrip.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(-4) });
     assert(
       pastBeforeReturn.status === 'active' && BookingEngine.isOverdue(pastBeforeReturn) && tripsBeforeReturn === 0 &&
-      db.bookings.findById(liveTrip.id).status === 'active' &&
-      db.bookings.findById(pastTrip.id).status === 'completed' && db.cars.findById(pastCar.id).total_trips === 1,
+      (await db.bookings.findById(liveTrip.id)).status === 'active' &&
+      (await db.bookings.findById(pastTrip.id)).status === 'completed' && (await db.cars.findById(pastCar.id)).total_trips === 1,
       'BUG-10/BUG-26: trips start on the pickup day and stay active (overdue) until the return is recorded; then they complete and count'
     );
 
@@ -447,27 +447,28 @@ async function runTests() {
     );
 
     // BUG-21: the deposit is recorded as held, then refunded when the car is returned or the booking is cancelled
-    const depositTrip = db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-12), end_date: karachiDay(-10), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed', deposit_status: 'held' });
-    db.payments.create({ booking_id: depositTrip.id, amount: 3000, deposit_amount: 5000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-DEPOSIT-TEST' });
-    const heldBefore = db.payments.findByBookingId(depositTrip.id)[0].deposit_status;
-    BookingEngine.refreshStatuses();
-    const heldDuringTrip = db.bookings.findById(depositTrip.id).status === 'active' && db.bookings.findById(depositTrip.id).deposit_status === 'held';
+    const depositTrip = await db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-12), end_date: karachiDay(-10), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed', deposit_status: 'held' });
+    await db.payments.create({ booking_id: depositTrip.id, amount: 3000, deposit_amount: 5000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-DEPOSIT-TEST' });
+    const heldBefore = (await db.payments.findByBookingId(depositTrip.id))[0].deposit_status;
+    await BookingEngine.refreshStatuses();
+    const heldDuringTrip = (await db.bookings.findById(depositTrip.id)).status === 'active' && (await db.bookings.findById(depositTrip.id)).deposit_status === 'held';
     await BookingEngine.recordReturn({ bookingId: depositTrip.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(-10) });
-    const depositPayment = db.payments.findByBookingId(depositTrip.id)[0];
+    const depositPayment = (await db.payments.findByBookingId(depositTrip.id))[0];
     assert(
-      heldBefore === 'held' && heldDuringTrip && db.bookings.findById(depositTrip.id).deposit_status === 'refunded' &&
+      heldBefore === 'held' && heldDuringTrip && (await db.bookings.findById(depositTrip.id)).deposit_status === 'refunded' &&
       depositPayment.deposit_refund_amount === 5000 &&
       depositPayment.deposit_status === 'refunded' && depositPayment.status === 'completed' &&
-      db.bookings.findById(liveTrip.id).deposit_status === 'held' &&
-      db.payments.findByBookingId(freshBooking.body.booking.id)[0].deposit_status === 'held' &&
-      db.payments.findByBookingId(futureBooking.body.booking.id).every(p => p.deposit_status === 'refunded') &&
-      db.bookings.findById('WF-KHI-8192').deposit_status === 'refunded',
+      (await db.bookings.findById(liveTrip.id)).deposit_status === 'held' &&
+      (await db.payments.findByBookingId(freshBooking.body.booking.id))[0].deposit_status === 'held' &&
+      (await db.payments.findByBookingId(futureBooking.body.booking.id)).every(p => p.deposit_status === 'refunded') &&
+      (await db.bookings.findById('WF-KHI-8192')).deposit_status === 'refunded',
       'BUG-21: deposits are held during a trip and refunded when the return is recorded or the booking is cancelled; the rental fee stays paid'
     );
 
     // BUG-22: per-car revenue follows the same rule as the analytics card (started or finished trips only)
     const revenueCars = (await request('GET', '/api/fleet/my-cars', { token: ownerToken })).body.cars;
-    const sumFor = (carId, statuses) => db.bookings.list({ car_id: carId }).filter(b => statuses.includes(b.status)).reduce((sum, b) => sum + Number(b.total_price), 0);
+    const storedBookings = await db.bookings.list({});
+    const sumFor = (carId, statuses) => storedBookings.filter(b => b.car_id === carId && statuses.includes(b.status)).reduce((sum, b) => sum + Number(b.total_price), 0);
     const liveCarRow = revenueCars.find(c => c.id === liveCar.id);
     const upcomingOnlyRow = revenueCars.find(c => c.id === sameDayCar.id);
     assert(
@@ -492,7 +493,7 @@ async function runTests() {
     const duplicateCnic = await request('POST', '/api/kyc/upload', { token: cnicBorrower.body.token, form: kycForm(PNG_1x1, { cnic: '4210112345671' }) }); // the seeded verified customer's CNIC
     await new Promise(resolve => setTimeout(resolve, 100)); // rejected files are deleted asynchronously
     assert(
-      duplicateCnic.status === 409 && countKycFiles() === kycFilesBefore && db.kyc.findByUserId(cnicBorrower.body.user.id) === null,
+      duplicateCnic.status === 409 && countKycFiles() === kycFilesBefore && await db.kyc.findByUserId(cnicBorrower.body.user.id) === null,
       'SEC-17: a CNIC already used by another account is refused (409) and the uploaded files are deleted'
     );
 
@@ -547,7 +548,7 @@ async function runTests() {
     }
     assert(
       noMailBooking && noMailBooking.booking.status === 'confirmed' && noMailBooking.booking.payment_status === 'paid' &&
-      db.payments.findByBookingId(noMailBooking.booking.id)[0].status === 'completed',
+      (await db.payments.findByBookingId(noMailBooking.booking.id))[0].status === 'completed',
       'BUG-25: if the confirmation email fails, the booking still stands as confirmed and paid (no error, no double booking on retry)'
     );
 
@@ -560,9 +561,9 @@ async function runTests() {
       keyReuse = err;
     }
     assert(
-      freshBooking.status === 201 && db.bookings.findById(freshBooking.body.booking.id).idempotency_key === 'test-fresh-booking-0001' &&
+      freshBooking.status === 201 && (await db.bookings.findById(freshBooking.body.booking.id)).idempotency_key === 'test-fresh-booking-0001' &&
       replay.replayed === true && replay.booking.id === freshBooking.body.booking.id &&
-      db.bookings.list({}).filter(b => b.idempotency_key === 'test-fresh-booking-0001').length === 1 &&
+      (await db.bookings.list({})).filter(b => b.idempotency_key === 'test-fresh-booking-0001').length === 1 &&
       keyReuse && keyReuse.status === 422,
       'BUG-25: a repeated booking request (same Idempotency-Key) returns the original booking; reusing a key for other dates is refused'
     );
@@ -578,8 +579,8 @@ async function runTests() {
     } finally {
       db.payments.create = realPaymentCreate;
     }
-    const failedAttempt = db.bookings.list({}).find(b => b.idempotency_key === 'test-payment-failure-01');
-    const freedAfterFailure = BookingEngine.isCarAvailable(engineCar.id, karachiDay(210), karachiDay(211)).available;
+    const failedAttempt = (await db.bookings.list({})).find(b => b.idempotency_key === 'test-payment-failure-01');
+    const freedAfterFailure = (await BookingEngine.isCarAvailable(engineCar.id, karachiDay(210), karachiDay(211))).available;
     const retryAfterFailure = await serviceBooking(engineCar, 210, 211, { idempotencyKey: 'test-payment-failure-01' });
     assert(
       paymentError && failedAttempt && failedAttempt.status === 'cancelled' && failedAttempt.payment_status === 'failed' && freedAfterFailure &&
@@ -588,13 +589,13 @@ async function runTests() {
     );
 
     // BUG-25: a booking left waiting for payment (server stopped mid-booking) stops blocking the car after 15 minutes
-    const stuck = db.bookings.create({ car_id: engineCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(220), end_date: karachiDay(221), days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'pending_payment', payment_status: 'pending' });
-    const blockedWhilePending = !BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221)).available;
-    db.bookings.update(stuck.id, { created_at: new Date(Date.now() - BookingEngine.PENDING_PAYMENT_TIMEOUT_MS - 60000).toISOString() });
-    BookingEngine.refreshStatuses();
+    const stuck = await db.bookings.create({ car_id: engineCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(220), end_date: karachiDay(221), days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'pending_payment', payment_status: 'pending' });
+    const blockedWhilePending = !(await BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221))).available;
+    await db.bookings.update(stuck.id, { created_at: new Date(Date.now() - BookingEngine.PENDING_PAYMENT_TIMEOUT_MS - 60000).toISOString() });
+    await BookingEngine.refreshStatuses();
     assert(
-      blockedWhilePending && db.bookings.findById(stuck.id).status === 'cancelled' &&
-      BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221)).available,
+      blockedWhilePending && (await db.bookings.findById(stuck.id)).status === 'cancelled' &&
+      (await BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221))).available,
       'BUG-25: a booking stuck waiting for payment is cancelled after 15 minutes and the car is free again'
     );
 
@@ -608,8 +609,8 @@ async function runTests() {
       threeDayQuote.body.pricing.days === 3 && threeDayQuote.body.pricing.total_rental === 3 * engineCar.daily_rate &&
       oneDayQuote.body.pricing.days === 1 &&
       calendarBooking.booking.days === 3 && calendarBooking.booking.total_price === 3 * engineCar.daily_rate &&
-      !BookingEngine.isCarAvailable(engineCar.id, karachiDay(242), karachiDay(242)).available &&
-      BookingEngine.isCarAvailable(engineCar.id, karachiDay(243), karachiDay(243)).available &&
+      !(await BookingEngine.isCarAvailable(engineCar.id, karachiDay(242), karachiDay(242))).available &&
+      (await BookingEngine.isCarAvailable(engineCar.id, karachiDay(243), karachiDay(243))).available &&
       aiDates && BookingEngine.rentalDays(aiDates.start, aiDates.end) === 3,
       'BUG-28: 10-12 Oct is charged as 3 days and reserves exactly those 3 days; the assistant counts days the same way'
     );
@@ -626,9 +627,9 @@ async function runTests() {
 
     // BUG-26: an overdue car blocks today's bookings, shows as overdue, and the owner records the return with a settlement
     const returnCar = (await request('POST', '/api/fleet/cars', { token: ownerToken, body: { ...carBody, title: 'Return Test Car', plate_number: 'TST-RET', daily_rate: 5000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25 } })).body.car;
-    const overdueTrip = db.bookings.create({ car_id: returnCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-5), end_date: karachiDay(-2), pickup_location: 'x', dropoff_location: 'x', days: 4, daily_rate: 5000, total_price: 20000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25, status: 'confirmed', payment_status: 'paid', deposit_status: 'held' });
-    db.payments.create({ booking_id: overdueTrip.id, amount: 20000, deposit_amount: 20000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-OVERDUE-TEST' });
-    BookingEngine.refreshStatuses();
+    const overdueTrip = await db.bookings.create({ car_id: returnCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-5), end_date: karachiDay(-2), pickup_location: 'x', dropoff_location: 'x', days: 4, daily_rate: 5000, total_price: 20000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25, status: 'confirmed', payment_status: 'paid', deposit_status: 'held' });
+    await db.payments.create({ booking_id: overdueTrip.id, amount: 20000, deposit_amount: 20000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-OVERDUE-TEST' });
+    await BookingEngine.refreshStatuses();
     const todayQuote = await availabilityFor(returnCar, 0, 0);
     const tomorrowQuote = await availabilityFor(returnCar, 1, 1);
     const overdueRow = (await request('GET', '/api/fleet/bookings', { token: ownerToken })).body.bookings.find(b => b.id === overdueTrip.id);
@@ -644,17 +645,17 @@ async function runTests() {
 
     const returnPath = `/api/fleet/bookings/${overdueTrip.id}/return`;
     const preview = await request('GET', `/api/fleet/bookings/${overdueTrip.id}/return-preview?km_driven=1000&damage_charge=1000`, { token: ownerToken });
-    const stillActiveAfterPreview = db.bookings.findById(overdueTrip.id).status === 'active'; // a preview saves nothing
+    const stillActiveAfterPreview = (await db.bookings.findById(overdueTrip.id)).status === 'active'; // a preview saves nothing
     const strangerReturn = await request('POST', returnPath, { token: newOwner.body.token, body: {} });
     const badKm = await request('POST', returnPath, { token: ownerToken, body: { km_driven: -5 } });
     const futureReturn = await request('POST', returnPath, { token: ownerToken, body: { returned_on: karachiDay(1) } });
     const notStarted = await request('POST', `/api/fleet/bookings/${freshBooking.body.booking.id}/return`, { token: ownerToken, body: {} });
     const recorded = await request('POST', returnPath, { token: ownerToken, body: { km_driven: 500, damage_charge: 0, notes: 'Fuel full' } });
     const recordedAgain = await request('POST', returnPath, { token: ownerToken, body: {} });
-    const settledPayment = db.payments.findByBookingId(overdueTrip.id)[0];
+    const settledPayment = (await db.payments.findByBookingId(overdueTrip.id))[0];
     const settledStats = (await request('GET', '/api/fleet/analytics', { token: ownerToken })).body.analytics;
     const freeAfterReturn = await availabilityFor(returnCar, 0, 0);
-    const settlementNote = db.notifications.list({ user_id: 'usr_customer_01' }).find(n => n.body.includes(overdueTrip.id) && /deposit/i.test(n.title));
+    const settlementNote = (await db.notifications.list({ user_id: 'usr_customer_01' })).find(n => n.body.includes(overdueTrip.id) && /deposit/i.test(n.title));
     const p = preview.body.settlement || {};
     const r = recorded.body.settlement || {};
     assert(
@@ -666,7 +667,7 @@ async function runTests() {
       recorded.status === 200 && r.late_fee === 10000 && r.excess_km === 0 && r.deposit_refund_amount === 10000 && r.deposit_status === 'partially_refunded' &&
       recorded.body.booking.status === 'completed' && recorded.body.booking.return_notes === 'Fuel full' && recordedAgain.status === 409 &&
       settledPayment.deposit_status === 'partially_refunded' && settledPayment.deposit_refund_amount === 10000 &&
-      db.cars.findById(returnCar.id).total_trips === 1 && freeAfterReturn.body.available === true &&
+      (await db.cars.findById(returnCar.id)).total_trips === 1 && freeAfterReturn.body.available === true &&
       settledStats.extra_charges_pkr >= 10000 && Boolean(settlementNote),
       'BUG-26: recording a return settles late days, extra km and damage against the deposit, completes the trip and frees the car'
     );
@@ -680,13 +681,13 @@ async function runTests() {
     });
     let seededPasswordError = null;
     try {
-      assertNoSeededPasswords({ isProduction: true });
+      await assertNoSeededPasswords({ isProduction: true });
     } catch (err) {
       seededPasswordError = err;
     }
     let devCheckError = null;
     try {
-      assertNoSeededPasswords({ isProduction: false });
+      await assertNoSeededPasswords({ isProduction: false });
     } catch (err) {
       devCheckError = err;
     }
@@ -724,13 +725,13 @@ async function runTests() {
     const changed = await request('POST', '/api/auth/change-password', { token: borrowerToken, body: { current_password: 'secret123', new_password: 'brandnew123' } });
     const oldTokenAfter = await request('GET', '/api/auth/me', { token: borrowerToken });
     const newTokenAfter = await request('GET', '/api/auth/me', { token: changed.body.token });
-    const storedUser = db.users.findById(cnicBorrower.body.user.id);
+    const storedUser = await db.users.findById(cnicBorrower.body.user.id);
     assert(
       renamed.status === 200 && renamed.body.user.name === 'CNIC Borrower Renamed' && renamed.body.user.phone === '+92 301 1111111' &&
       badName.status === 400 && wrongCurrent.status === 400 && tooShort.status === 400 &&
       changed.status === 200 && oldTokenAfter.status === 401 && newTokenAfter.status === 200 &&
       bcrypt.compareSync('brandnew123', storedUser.password_hash) &&
-      db.notifications.list({ user_id: storedUser.id }).some(n => /password was changed/.test(n.title)),
+      (await db.notifications.list({ user_id: storedUser.id })).some(n => /password was changed/.test(n.title)),
       'SEC-22: users can edit their name and phone and change their password; the change signs out every other session'
     );
 
@@ -776,6 +777,138 @@ async function runTests() {
       switchToLink.status === 200 && !switchToLink.body.car.photo_file && photoGone.status === 404 && countPhotos() === 0,
       'UX-17: owners can upload a real photo (images only, content-checked, owner only); switching to a link removes the old file'
     );
+
+    // 20. Cloud phase, step 1 (AWS-01): the data layer answers with promises and supports transactions.
+    // Ten bookings for one car and the same days, all started at the same moment
+    const rush = await Promise.allSettled(Array.from({ length: 10 }, () => serviceBooking(engineCar, 250, 251)));
+    const rushWon = rush.filter(r => r.status === 'fulfilled');
+    const rushLost = rush.filter(r => r.status === 'rejected');
+    const rushStored = (await db.bookings.list({ car_id: engineCar.id }))
+      .filter(b => b.start_date === karachiDay(250) && b.status !== 'cancelled');
+    assert(
+      rushWon.length === 1 && rushLost.length === 9 && rushLost.every(r => r.reason.status === 409) && rushStored.length === 1,
+      'AWS-01: ten bookings for the same car and days at the same moment give exactly one booking; the other nine get 409'
+    );
+
+    const order = [];
+    const slowTransaction = db.withTransaction(async () => {
+      order.push('transaction starts');
+      await new Promise(resolve => setTimeout(resolve, 30));
+      const usersSeenInside = await db.withTransaction(async () => (await db.users.list()).length); // nested: joins
+      order.push('transaction ends');
+      return usersSeenInside;
+    });
+    const outsideCall = db.users.list().then(list => {
+      order.push('outside call answered');
+      return list.length;
+    });
+    const [usersInside, usersOutside] = await Promise.all([slowTransaction, outsideCall]);
+    let failedTransaction = null;
+    try {
+      await db.withTransaction(async () => { throw new Error('stop'); });
+    } catch (err) {
+      failedTransaction = err;
+    }
+    assert(
+      db.users.findById('usr_customer_01') instanceof Promise &&
+      order.join(' > ') === 'transaction starts > transaction ends > outside call answered' &&
+      usersInside === usersOutside && failedTransaction && failedTransaction.message === 'stop' &&
+      (await db.users.findById('usr_customer_01')).id === 'usr_customer_01',
+      'AWS-01: a transaction has the data to itself until it ends, a nested one joins it, and a failed one does not block later calls'
+    );
+
+    const twinEmail = `twin-${Date.now()}@example.com`;
+    const twinBody = { name: 'Twin Signup', email: twinEmail, password: 'twin-password-1', phone: '+92 300 5550101', role: 'customer' };
+    const twins = await Promise.all([
+      request('POST', '/api/auth/register', { body: twinBody }),
+      request('POST', '/api/auth/register', { body: twinBody })
+    ]);
+    assert(
+      twins.map(t => t.status).sort().join() === '201,409' &&
+      (await db.users.list()).filter(u => u.email === twinEmail).length === 1,
+      'AWS-01: two sign-ups with the same email at the same moment create one account (201 and 409)'
+    );
+
+    const usersFile = path.join(process.env.DATA_DIR, 'users.json');
+    const usersBackup = fs.readFileSync(usersFile, 'utf-8');
+    fs.writeFileSync(usersFile, usersBackup.slice(0, -15));
+    console.error = quiet; // the expected 500 below would otherwise print a stack trace
+    const meWhileDataDown = await request('GET', '/api/auth/me', { token: adminToken });
+    console.error = realConsoleError;
+    fs.writeFileSync(usersFile, usersBackup);
+    const meAfterRepair = await request('GET', '/api/auth/me', { token: adminToken });
+    assert(
+      meWhileDataDown.status === 500 && meWhileDataDown.body.message === 'Internal server error.' && meAfterRepair.status === 200,
+      'AWS-01: when the data layer fails, a signed-in request gets a server error (500), not "forged token", and works again afterwards'
+    );
+
+    // 20. Gemini cross-check, 2026-11-19: BUG-29 to BUG-33
+    // BUG-29: a KYC or owner decision whose notification can't be stored is still saved and reported as done
+    const realKycNotice = NotificationService.sendKYCNotification;
+    const realOwnerNotice = NotificationService.sendOwnerApplicationNotification;
+    NotificationService.sendKYCNotification = async () => { throw new Error('mail server down'); };
+    NotificationService.sendOwnerApplicationNotification = async () => { throw new Error('mail server down'); };
+    console.error = quiet;
+    let kycNoMail;
+    let ownerNoMail;
+    try {
+      kycNoMail = await request('POST', '/api/admin/kyc-review', { token: adminToken, body: { kyc_id: kycRetry.body.kyc.id, action: 'reject', rejection_reason: 'Still blurry' } });
+      ownerNoMail = await request('POST', '/api/admin/owner-review', { token: adminToken, body: { user_id: newOwner.body.user.id, action: 'approve' } });
+    } finally {
+      NotificationService.sendKYCNotification = realKycNotice;
+      NotificationService.sendOwnerApplicationNotification = realOwnerNotice;
+      console.error = realConsoleError;
+    }
+    assert(
+      kycNoMail.status === 200 && (await db.kyc.findById(kycRetry.body.kyc.id)).rejection_reason === 'Still blurry' &&
+      ownerNoMail.status === 200 && (await db.users.findById(newOwner.body.user.id)).owner_status === 'approved',
+      'BUG-29: a KYC or owner review is saved and answered 200 even when its notification cannot be stored'
+    );
+
+    // BUG-30: a car removed while its photo was uploading gets no photo, and the uploaded file is not left behind
+    const photosBeforeRace = countPhotos();
+    const realFindCar = db.cars.findById;
+    let carLookups = 0;
+    db.cars.findById = async (id) => {
+      const car = await realFindCar(id);
+      carLookups += 1;
+      return carLookups > 1 && car ? { ...car, archived: true } : car; // archived after the first check
+    };
+    let raceUpload;
+    try {
+      raceUpload = await request('POST', `/api/fleet/cars/${returnCar.id}/photo`, { token: ownerToken, form: photoForm(PNG_1x1) });
+    } finally {
+      db.cars.findById = realFindCar;
+    }
+    // The refused file is deleted in the background; give it up to a second
+    for (let i = 0; i < 20 && countPhotos() !== photosBeforeRace; i++) await new Promise(r => setTimeout(r, 50));
+    assert(
+      raceUpload.status === 404 && countPhotos() === photosBeforeRace && !(await db.cars.findById(returnCar.id)).photo_file,
+      'BUG-30: a photo uploaded for a car that was removed meanwhile is refused (404) and the file is deleted'
+    );
+
+    // BUG-31: two password changes at the same moment: one wins, the other is refused, sessions end once
+    const versionBefore = (await db.users.findById(cnicBorrower.body.user.id)).token_version || 0;
+    const racingChanges = await Promise.all(['racer-one-123', 'racer-two-123'].map(next =>
+      request('POST', '/api/auth/change-password', { token: changed.body.token, body: { current_password: 'brandnew123', new_password: next } })
+    ));
+    const winners = racingChanges.filter(r => r.status === 200);
+    const raced = await db.users.findById(cnicBorrower.body.user.id);
+    assert(
+      winners.length === 1 && racingChanges.some(r => [400, 401, 409].includes(r.status)) &&
+      raced.token_version === versionBefore + 1 &&
+      (await request('GET', '/api/auth/me', { token: winners[0].body.token })).status === 200,
+      'BUG-31: two password changes at the same moment: exactly one succeeds and its new session works'
+    );
+
+    // BUG-33: a car saved without an image gets the placeholder that ships with the app
+    const bareCar = await db.cars.create({ owner_id: 'usr_owner_01', title: 'Bare Car', make: 'Test', model: 'Bare', plate_number: 'TST-BARE' });
+    assert(
+      bareCar.image_url === '/assets/images/car-placeholder.svg' &&
+      fs.existsSync(path.join(__dirname, '..', 'public', bareCar.image_url)),
+      'BUG-33: a car saved without an image points at the placeholder file that exists'
+    );
+    await db.cars.update(bareCar.id, { archived: true });
 
     // 18. Isolation
     assert(fingerprintRealData() === realDataBefore, 'Real database files in server/db/data were not modified');

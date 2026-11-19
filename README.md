@@ -40,7 +40,7 @@ Then open **http://localhost:3000**.
 
 - `npm run seed` resets the app to the demo data (it deletes everything created through the app). Run it once before the first start, and whenever you want a clean slate.
 - `npm run dev` starts the server and restarts it automatically when you edit server files.
-- `npm test` runs 68 automated checks against a temporary copy of the data, so it never touches your real data and can run while the server is up.
+- `npm test` runs 76 automated checks against a temporary copy of the data, so it never touches your real data and can run while the server is up.
 - Only one server can use the data folder at a time. If `npm start` says another WayFare server is using it, stop that one first (Ctrl+C in its terminal).
 
 ### First-time configuration
@@ -149,7 +149,8 @@ Antigravity-Project/
 │   ├── index.js              # Express app: security headers, routes, static frontend
 │   ├── config.js             # Environment settings and production safety checks
 │   ├── db/
-│   │   ├── index.js          # JSON-file data store (cached, atomic writes)
+│   │   ├── index.js          # Data layer: async methods and db.withTransaction over the store
+│   │   ├── json-store.js     # JSON-file data store (cached, atomic writes)
 │   │   ├── seed.js           # Resets to demo data (npm run seed)
 │   │   ├── schema.sql        # Draft PostgreSQL schema for the cloud phase
 │   │   └── data/             # Local data files
@@ -161,5 +162,5 @@ Antigravity-Project/
 │   ├── index.html
 │   ├── css/styles.css
 │   └── js/                   # api, auth, app (router), cars, booking, kyc, notifications, ownerDashboard, adminDashboard, aiChat
-└── tests/api.test.js         # 68 integration checks on an isolated temp database
+└── tests/api.test.js         # 76 integration checks on an isolated temp database
 ```

@@ -110,13 +110,13 @@ router.post('/', bookingLimiter, authenticate, requireVerifiedKYC, async (req, r
  * GET /api/bookings/my
  * Returns all bookings for the authenticated user
  */
-router.get('/my', authenticate, (req, res) => {
+router.get('/my', authenticate, async (req, res) => {
   try {
-    const bookings = db.bookings.list({ customer_id: req.user.id });
-    const carsById = new Map(db.cars.list({ includeArchived: true }).map(c => [c.id, c]));
+    const bookings = await db.bookings.list({ customer_id: req.user.id });
+    const carsById = new Map((await db.cars.list({ includeArchived: true })).map(c => [c.id, c]));
     const myIds = new Set(bookings.map(b => b.id));
     const paymentsByBooking = new Map();
-    for (const p of db.payments.list()) {
+    for (const p of await db.payments.list()) {
       if (!myIds.has(p.booking_id)) continue;
       if (!paymentsByBooking.has(p.booking_id)) paymentsByBooking.set(p.booking_id, []);
       paymentsByBooking.get(p.booking_id).push(p);
@@ -154,15 +154,15 @@ router.get('/my', authenticate, (req, res) => {
 /**
  * GET /api/bookings/:id
  */
-router.get('/:id', authenticate, (req, res) => {
+router.get('/:id', authenticate, async (req, res) => {
   try {
-    const booking = db.bookings.findById(req.params.id);
+    const booking = await db.bookings.findById(req.params.id);
     if (!booking) {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
 
     // Access check: only booking customer, car owner, or admin can inspect
-    const car = db.cars.findById(booking.car_id);
+    const car = await db.cars.findById(booking.car_id);
     const isOwner = car && car.owner_id === req.user.id;
     const isCustomer = booking.customer_id === req.user.id;
     const isAdmin = req.user.role === 'admin';
@@ -171,8 +171,8 @@ router.get('/:id', authenticate, (req, res) => {
       return res.status(403).json({ success: false, message: 'Forbidden. You do not have permission to view this booking.' });
     }
 
-    const payments = db.payments.findByBookingId(booking.id);
-    const customer = db.users.findById(booking.customer_id);
+    const payments = await db.payments.findByBookingId(booking.id);
+    const customer = await db.users.findById(booking.customer_id);
 
     return res.json({
       success: true,
@@ -195,53 +195,60 @@ router.get('/:id', authenticate, (req, res) => {
  * Customers may cancel a confirmed booking up to the day before pickup (Karachi time).
  * Admins may also cancel trips that have started, e.g. to resolve a dispute.
  */
-router.post('/:id/cancel', authenticate, (req, res) => {
+router.post('/:id/cancel', authenticate, async (req, res) => {
   try {
-    const booking = db.bookings.findById(req.params.id);
-    if (!booking) {
-      return res.status(404).json({ success: false, message: 'Booking not found.' });
-    }
-
     const isAdmin = req.user.role === 'admin';
-    if (booking.customer_id !== req.user.id && !isAdmin) {
-      return res.status(403).json({ success: false, message: 'You can only cancel your own bookings.' });
-    }
 
-    if (!['confirmed', 'pending_payment', 'active'].includes(booking.status)) {
-      return res.status(400).json({ success: false, message: `Cannot cancel a booking with status '${booking.status}'.` });
-    }
+    // Reading the booking and cancelling it are one transaction, so its status can't change in between
+    const outcome = await db.withTransaction(async () => {
+      const booking = await db.bookings.findById(req.params.id);
+      if (!booking) return { status: 404, message: 'Booking not found.' };
 
-    // Once the pickup day has arrived (or the trip is active) only an admin can cancel
-    const tripStarted = booking.status === 'active' || booking.start_date <= todayInKarachi();
-    if (tripStarted && !isAdmin) {
-      return res.status(400).json({
-        success: false,
-        message: 'This booking can no longer be cancelled online because the pickup day has arrived. Please contact WayFare support.'
+      if (booking.customer_id !== req.user.id && !isAdmin) {
+        return { status: 403, message: 'You can only cancel your own bookings.' };
+      }
+
+      if (!['confirmed', 'pending_payment', 'active'].includes(booking.status)) {
+        return { status: 400, message: `Cannot cancel a booking with status '${booking.status}'.` };
+      }
+
+      // Once the pickup day has arrived (or the trip is active) only an admin can cancel
+      const tripStarted = booking.status === 'active' || booking.start_date <= todayInKarachi();
+      if (tripStarted && !isAdmin) {
+        return {
+          status: 400,
+          message: 'This booking can no longer be cancelled online because the pickup day has arrived. Please contact WayFare support.'
+        };
+      }
+
+      const wasPaid = booking.payment_status === 'paid';
+      const now = new Date().toISOString();
+
+      const updated = await db.bookings.update(booking.id, {
+        status: 'cancelled',
+        payment_status: wasPaid ? 'refunded' : booking.payment_status,
+        ...(wasPaid ? { deposit_status: 'refunded', deposit_refunded_at: now } : {}),
+        cancelled_at: now,
+        cancelled_by: req.user.id
       });
-    }
 
-    const wasPaid = booking.payment_status === 'paid';
-    const now = new Date().toISOString();
-
-    const updated = db.bookings.update(booking.id, {
-      status: 'cancelled',
-      payment_status: wasPaid ? 'refunded' : booking.payment_status,
-      ...(wasPaid ? { deposit_status: 'refunded', deposit_refunded_at: now } : {}),
-      cancelled_at: now,
-      cancelled_by: req.user.id
+      // Keep the payment ledger consistent with the booking
+      if (wasPaid) {
+        await db.payments.updateByBookingId(booking.id, { status: 'refunded', refunded_at: now, deposit_status: 'refunded', deposit_refunded_at: now });
+      }
+      return { updated, wasPaid };
     });
 
-    // Keep the payment ledger consistent with the booking
-    if (wasPaid) {
-      db.payments.updateByBookingId(booking.id, { status: 'refunded', refunded_at: now, deposit_status: 'refunded', deposit_refunded_at: now });
+    if (outcome.status) {
+      return res.status(outcome.status).json({ success: false, message: outcome.message });
     }
 
     return res.json({
       success: true,
-      message: wasPaid
+      message: outcome.wasPaid
         ? 'Booking cancelled. Rental fee and security deposit marked for refund.'
         : 'Booking cancelled.',
-      booking: updated
+      booking: outcome.updated
     });
   } catch (err) {
     console.error('Booking cancellation error:', err);

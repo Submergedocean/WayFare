@@ -42,25 +42,25 @@ function sendFleetError(res, err, fallbackMessage) {
 
 // Owners see their own cars; admins see every car on the platform.
 // includeArchived adds removed cars, whose bookings and service costs still count towards history.
-function fleetCarsFor(user, { includeArchived = false } = {}) {
+async function fleetCarsFor(user, { includeArchived = false } = {}) {
   const filter = { includeArchived };
   if (user.role !== 'admin') filter.owner_id = user.id;
-  return db.cars.list(filter);
+  return await db.cars.list(filter);
 }
 
 // A booking on one of this owner's cars (any car for admins), or null. Other owners' bookings look like missing ones.
-function fleetBookingFor(user, bookingId) {
-  const booking = db.bookings.findById(bookingId);
+async function fleetBookingFor(user, bookingId) {
+  const booking = await db.bookings.findById(bookingId);
   if (!booking) return null;
-  const car = db.cars.findById(booking.car_id);
+  const car = await db.cars.findById(booking.car_id);
   if (!car || (user.role !== 'admin' && car.owner_id !== user.id)) return null;
   return { booking, car };
 }
 
 // Trips that still tie up a car: anything not yet started, plus every trip in progress (even past its return
 // date, since an overdue car has not come back)
-function openBookingsFor(carId, today = todayInKarachi()) {
-  return db.bookings.list({ car_id: carId })
+async function openBookingsFor(carId, today = todayInKarachi()) {
+  return (await db.bookings.list({ car_id: carId }))
     .filter(b => b.status === 'active' || (['pending_payment', 'confirmed'].includes(b.status) && b.end_date >= today));
 }
 
@@ -70,16 +70,18 @@ router.use(authenticate, requireRole('owner', 'admin'));
 /**
  * GET /api/fleet/my-cars
  */
-router.get('/my-cars', (req, res) => {
+router.get('/my-cars', async (req, res) => {
   try {
-    const cars = fleetCarsFor(req.user);
+    const cars = await fleetCarsFor(req.user);
 
     // Enrich each car with its bookings and revenue. "Earned" uses the same rule as /analytics
     // (trips that have started or finished); confirmed future trips are reported separately.
     const sumPrice = list => list.reduce((acc, b) => acc + Number(b.total_price), 0);
+    const allBookings = await db.bookings.list({});
+    const allMaintenance = await db.maintenance.list();
     const enriched = cars.map(car => {
-      const carBookings = db.bookings.list({ car_id: car.id });
-      const maintenance = db.maintenance.listByCar(car.id);
+      const carBookings = allBookings.filter(b => b.car_id === car.id);
+      const maintenance = allMaintenance.filter(r => r.car_id === car.id);
 
       return {
         ...car,
@@ -100,24 +102,28 @@ router.get('/my-cars', (req, res) => {
  * POST /api/fleet/cars
  * Add a new car to owner's fleet
  */
-router.post('/cars', requireApprovedOwner, (req, res) => {
+router.post('/cars', requireApprovedOwner, async (req, res) => {
   try {
     const car = validateNewCar(req.body);
 
-    // Check duplicate plate (removed cars keep their plate, as bookings still reference them)
-    const existingCars = db.cars.list({ includeArchived: true });
-    if (existingCars.some(c => c.plate_number.toUpperCase() === car.plate_number)) {
+    // The plate check and the save are one transaction, so the same plate can't be registered twice at once
+    const newCar = await db.withTransaction(async () => {
+      // Check duplicate plate (removed cars keep their plate, as bookings still reference them)
+      const existingCars = await db.cars.list({ includeArchived: true });
+      if (existingCars.some(c => c.plate_number.toUpperCase() === car.plate_number)) return null;
+
+      return db.cars.create({
+        ...car,
+        owner_id: req.user.id,
+        status: 'available'
+      });
+    });
+    if (!newCar) {
       return res.status(409).json({
         success: false,
         message: 'A vehicle with this license plate number is already registered.'
       });
     }
-
-    const newCar = db.cars.create({
-      ...car,
-      owner_id: req.user.id,
-      status: 'available'
-    });
 
     return res.status(201).json({
       success: true,
@@ -133,9 +139,9 @@ router.post('/cars', requireApprovedOwner, (req, res) => {
  * PUT /api/fleet/cars/:id
  * Update vehicle details or status
  */
-router.put('/cars/:id', requireApprovedOwner, (req, res) => {
+router.put('/cars/:id', requireApprovedOwner, async (req, res) => {
   try {
-    const car = db.cars.findById(req.params.id);
+    const car = await db.cars.findById(req.params.id);
     if (!car || car.archived) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
@@ -148,13 +154,13 @@ router.put('/cars/:id', requireApprovedOwner, (req, res) => {
     // Switching to a photo URL (or the placeholder) retires the uploaded photo
     const keepsUploadedPhoto = !updates.image_url || updates.image_url.startsWith(`/api/cars/${car.id}/photo`);
     if (car.photo_file && !keepsUploadedPhoto) updates.photo_file = null;
-    const updated = db.cars.update(car.id, updates);
+    const updated = await db.cars.update(car.id, updates);
     if (car.photo_file && !keepsUploadedPhoto) removeCarPhoto(car.photo_file);
 
     // Pausing a car stops new bookings but does not cancel existing ones; tell the owner how many still stand
     let upcomingBookings = 0;
     if (updates.status && updates.status !== 'available') {
-      upcomingBookings = openBookingsFor(car.id).length;
+      upcomingBookings = (await openBookingsFor(car.id)).length;
     }
 
     return res.json({
@@ -174,9 +180,9 @@ router.put('/cars/:id', requireApprovedOwner, (req, res) => {
  * POST /api/fleet/cars/:id/photo (multipart, field "photo": JPG/PNG/WEBP up to 5 MB)
  * Stores a photo of the actual car and makes it the listing image.
  */
-router.post('/cars/:id/photo', requireApprovedOwner, photoLimiter, (req, res, next) => {
+router.post('/cars/:id/photo', requireApprovedOwner, photoLimiter, async (req, res, next) => {
   // Check the car before accepting any file
-  const car = db.cars.findById(req.params.id);
+  const car = await db.cars.findById(req.params.id);
   if (!car || car.archived) {
     return res.status(404).json({ success: false, message: 'Car not found.' });
   }
@@ -184,7 +190,7 @@ router.post('/cars/:id/photo', requireApprovedOwner, photoLimiter, (req, res, ne
     return res.status(403).json({ success: false, message: 'Forbidden. You do not own this vehicle.' });
   }
   return next();
-}, uploadCarPhoto.single('photo'), (req, res) => {
+}, uploadCarPhoto.single('photo'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ success: false, message: 'Choose a photo to upload (field "photo").' });
@@ -194,13 +200,23 @@ router.post('/cars/:id/photo', requireApprovedOwner, photoLimiter, (req, res, ne
       return res.status(400).json({ success: false, message: 'That file is not a real JPG, PNG or WEBP image.' });
     }
 
-    const car = db.cars.findById(req.params.id);
-    const updated = db.cars.update(car.id, {
-      photo_file: req.file.filename,
-      // The version number makes browsers fetch the new photo instead of a cached old one
-      image_url: `/api/cars/${car.id}/photo?v=${Date.now()}`
+    // Checked again: the car may have been removed while the file was uploading
+    const saved = await db.withTransaction(async () => {
+      const car = await db.cars.findById(req.params.id);
+      if (!car || car.archived) return null;
+      const updated = await db.cars.update(car.id, {
+        photo_file: req.file.filename,
+        // The version number makes browsers fetch the new photo instead of a cached old one
+        image_url: `/api/cars/${car.id}/photo?v=${Date.now()}`
+      });
+      return { previousFile: car.photo_file, updated };
     });
-    if (car.photo_file && car.photo_file !== req.file.filename) removeCarPhoto(car.photo_file);
+    if (!saved) {
+      removeUploadedFiles([req.file]);
+      return res.status(404).json({ success: false, message: 'Car not found.' });
+    }
+    const { previousFile, updated } = saved;
+    if (previousFile && previousFile !== req.file.filename) removeCarPhoto(previousFile);
 
     return res.json({ success: true, message: 'Photo uploaded.', car: updated });
   } catch (err) {
@@ -214,30 +230,37 @@ router.post('/cars/:id/photo', requireApprovedOwner, photoLimiter, (req, res, ne
  * Removes a vehicle from the fleet. The record is archived rather than erased so past bookings,
  * payments and service history stay intact. Refused while the car has upcoming or ongoing trips.
  */
-router.delete('/cars/:id', requireApprovedOwner, (req, res) => {
+router.delete('/cars/:id', requireApprovedOwner, async (req, res) => {
   try {
-    const car = db.cars.findById(req.params.id);
-    if (!car || car.archived) {
+    // One transaction: the car is looked up, and no booking can be made for it, between the checks and its removal
+    const outcome = await db.withTransaction(async () => {
+      const found = await db.cars.findById(req.params.id);
+      if (!found || found.archived) return { error: 404 };
+      if (found.owner_id !== req.user.id && req.user.role !== 'admin') return { error: 403 };
+
+      const openBookings = await openBookingsFor(found.id);
+      if (openBookings.length > 0) return { car: found, openCount: openBookings.length };
+
+      await db.cars.update(found.id, {
+        archived: true,
+        archived_at: new Date().toISOString(),
+        archived_by: req.user.id
+      });
+      return { car: found, openCount: 0 };
+    });
+    if (outcome.error === 404) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
-
-    if (car.owner_id !== req.user.id && req.user.role !== 'admin') {
+    if (outcome.error === 403) {
       return res.status(403).json({ success: false, message: 'Forbidden. You do not own this vehicle.' });
     }
-
-    const openBookings = openBookingsFor(car.id);
-    if (openBookings.length > 0) {
+    const { car, openCount } = outcome;
+    if (openCount > 0) {
       return res.status(409).json({
         success: false,
-        message: `This vehicle has ${openBookings.length} upcoming or ongoing booking(s). Cancel them, or record the car's return, before removing it.`
+        message: `This vehicle has ${openCount} upcoming or ongoing booking(s). Cancel them, or record the car's return, before removing it.`
       });
     }
-
-    db.cars.update(car.id, {
-      archived: true,
-      archived_at: new Date().toISOString(),
-      archived_by: req.user.id
-    });
 
     return res.json({ success: true, message: `${car.title} has been removed from the fleet.` });
   } catch (err) {
@@ -250,16 +273,16 @@ router.delete('/cars/:id', requireApprovedOwner, (req, res) => {
  * GET /api/fleet/bookings
  * Bookings for the owner's cars (all cars for admins), including removed cars
  */
-router.get('/bookings', (req, res) => {
+router.get('/bookings', async (req, res) => {
   try {
-    const carsById = new Map(fleetCarsFor(req.user, { includeArchived: true }).map(c => [c.id, c]));
+    const carsById = new Map((await fleetCarsFor(req.user, { includeArchived: true })).map(c => [c.id, c]));
 
-    const usersById = new Map(db.users.list({}).map(u => [u.id, u]));
+    const usersById = new Map((await db.users.list({})).map(u => [u.id, u]));
     const paymentsByBooking = new Map();
-    for (const p of db.payments.list()) paymentsByBooking.set(p.booking_id, p);
+    for (const p of await db.payments.list()) paymentsByBooking.set(p.booking_id, p);
 
     const today = todayInKarachi();
-    const ownerBookings = db.bookings.list({})
+    const ownerBookings = (await db.bookings.list({}))
       .filter(b => carsById.has(b.car_id))
       .sort((a, b) => (a.start_date < b.start_date ? 1 : a.start_date > b.start_date ? -1 : 0))
       .map(({ idempotency_key, ...b }) => {
@@ -288,13 +311,13 @@ router.get('/bookings', (req, res) => {
  * GET /api/fleet/bookings/:id/return-preview?returned_on=&km_driven=&damage_charge=
  * What recording the return would settle (late days, extra km, damage, deposit refund). Saves nothing.
  */
-router.get('/bookings/:id/return-preview', requireApprovedOwner, (req, res) => {
+router.get('/bookings/:id/return-preview', requireApprovedOwner, async (req, res) => {
   try {
-    if (!fleetBookingFor(req.user, req.params.id)) {
+    if (!await fleetBookingFor(req.user, req.params.id)) {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
     const input = validateReturn(req.query);
-    const settlement = BookingEngine.previewReturn({ bookingId: req.params.id, ...input });
+    const settlement = await BookingEngine.previewReturn({ bookingId: req.params.id, ...input });
     return res.json({ success: true, settlement });
   } catch (err) {
     return sendFleetError(res, err, 'Failed to work out the settlement.');
@@ -308,7 +331,7 @@ router.get('/bookings/:id/return-preview', requireApprovedOwner, (req, res) => {
  */
 router.post('/bookings/:id/return', requireApprovedOwner, async (req, res) => {
   try {
-    if (!fleetBookingFor(req.user, req.params.id)) {
+    if (!await fleetBookingFor(req.user, req.params.id)) {
       return res.status(404).json({ success: false, message: 'Booking not found.' });
     }
     const input = validateReturn(req.body);
@@ -335,10 +358,10 @@ router.post('/bookings/:id/return', requireApprovedOwner, async (req, res) => {
 /**
  * GET /api/fleet/maintenance
  */
-router.get('/maintenance', (req, res) => {
+router.get('/maintenance', async (req, res) => {
   try {
-    const carsById = new Map(fleetCarsFor(req.user, { includeArchived: true }).map(c => [c.id, c]));
-    const allRecords = db.maintenance.list();
+    const carsById = new Map((await fleetCarsFor(req.user, { includeArchived: true })).map(c => [c.id, c]));
+    const allRecords = await db.maintenance.list();
 
     const filtered = allRecords
       .filter(r => carsById.has(r.car_id))
@@ -361,11 +384,11 @@ router.get('/maintenance', (req, res) => {
  * POST /api/fleet/maintenance
  * Add new maintenance log
  */
-router.post('/maintenance', requireApprovedOwner, (req, res) => {
+router.post('/maintenance', requireApprovedOwner, async (req, res) => {
   try {
     const record = validateMaintenance(req.body);
 
-    const car = db.cars.findById(record.car_id);
+    const car = await db.cars.findById(record.car_id);
     if (!car || car.archived) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
@@ -374,7 +397,7 @@ router.post('/maintenance', requireApprovedOwner, (req, res) => {
       return res.status(403).json({ success: false, message: 'Forbidden. You do not own this vehicle.' });
     }
 
-    const created = db.maintenance.create({ ...record, status: 'completed' });
+    const created = await db.maintenance.create({ ...record, status: 'completed' });
 
     return res.status(201).json({ success: true, message: 'Maintenance record added.', record: created });
   } catch (err) {
@@ -386,15 +409,15 @@ router.post('/maintenance', requireApprovedOwner, (req, res) => {
  * GET /api/fleet/analytics
  * Performance metrics for the owner's fleet (whole platform for admins)
  */
-router.get('/analytics', (req, res) => {
+router.get('/analytics', async (req, res) => {
   try {
     const today = todayInKarachi();
     const windowStart = addDays(today, -(UTILIZATION_WINDOW_DAYS - 1));
 
     // Current fleet for vehicle counts; removed cars still count towards revenue and service spend
-    const ownerCars = fleetCarsFor(req.user);
-    const carIds = new Set(fleetCarsFor(req.user, { includeArchived: true }).map(c => c.id));
-    const allBookings = db.bookings.list({}).filter(b => carIds.has(b.car_id));
+    const ownerCars = await fleetCarsFor(req.user);
+    const carIds = new Set((await fleetCarsFor(req.user, { includeArchived: true })).map(c => c.id));
+    const allBookings = (await db.bookings.list({})).filter(b => carIds.has(b.car_id));
     const sumPrice = list => list.reduce((sum, b) => sum + Number(b.total_price), 0);
 
     // Earned = trips that have started or finished; upcoming = confirmed trips not yet started
@@ -406,7 +429,7 @@ router.get('/analytics', (req, res) => {
       .filter(b => b.status === 'completed')
       .reduce((sum, b) => sum + (Number(b.deposit_deductions) || 0), 0);
 
-    const maintenanceLogs = db.maintenance.list().filter(r => carIds.has(r.car_id));
+    const maintenanceLogs = (await db.maintenance.list()).filter(r => carIds.has(r.car_id));
     const totalMaintenanceExpense = maintenanceLogs.reduce((sum, r) => sum + Number(r.cost), 0);
 
     // Utilization = share of car-days in the last 30 days covered by trips (current fleet only)

@@ -73,24 +73,25 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'healthy', timestamp: new Date().toISOString() });
 });
 
-// Keep booking statuses (confirmed -> active -> completed) in line with the calendar; runs at most once a minute
-const BookingEngine = require('./services/bookingEngine');
-app.use('/api', (req, res, next) => {
-  try {
-    BookingEngine.refreshStatusesIfDue();
-  } catch (err) {
-    console.error('Booking status refresh failed:', err);
-  }
-  next();
-});
-
-// Broad per-IP ceiling for the whole API; individual routes add stricter limits
+// Broad per-IP ceiling for the whole API; individual routes add stricter limits.
+// It comes first so requests that are turned away never reach the status refresh below.
 app.use('/api', rateLimiter({
   name: 'api',
   windowMs: 60 * 1000,
   max: 600,
   message: 'Too many requests from this network. Please slow down and try again shortly.'
 }));
+
+// Keep booking statuses (confirmed -> active -> completed) in line with the calendar; runs at most once a minute
+const BookingEngine = require('./services/bookingEngine');
+app.use('/api', async (req, res, next) => {
+  try {
+    await BookingEngine.refreshStatusesIfDue();
+  } catch (err) {
+    console.error('Booking status refresh failed:', err);
+  }
+  next();
+});
 
 // API Routes
 app.use('/api/auth', authRoutes);
@@ -115,9 +116,9 @@ app.use(errorHandler);
 
 // Start the HTTP server only when run directly (npm start / npm run dev), not when imported by tests
 // Starts the HTTP server. Tests load `app` directly and skip these start-up checks.
-function start(port = config.port, host = config.host) {
+async function start(port = config.port, host = config.host) {
   acquireDataLock(config.dataDir);
-  assertNoSeededPasswords(config);
+  await assertNoSeededPasswords(config);
 
   const server = app.listen(port, host, () => {
     console.log('========================================================');
@@ -152,12 +153,10 @@ function start(port = config.port, host = config.host) {
 }
 
 if (require.main === module) {
-  try {
-    start();
-  } catch (err) {
+  start().catch(err => {
     console.error(`❌ ${err.message}`);
     process.exit(1);
-  }
+  });
 }
 
 module.exports = { app, start };

@@ -81,36 +81,42 @@ router.post(
         return reject(400, 'One or more files are not genuine JPG, PNG, WEBP or PDF documents.');
       }
 
-      // One identity, one account: refuse a CNIC that another account is using (pending or verified).
-      // A record that was rejected does not block the real holder from verifying later.
-      const takenByAnother = db.kyc.findByCnic(cleanCNIC)
-        .some(k => k.user_id !== req.user.id && (k.status === 'pending' || k.status === 'verified'));
-      if (takenByAnother) {
+      // The CNIC check and the save are one transaction, so two accounts can't claim the same CNIC at once
+      const saved = await db.withTransaction(async () => {
+        // One identity, one account: refuse a CNIC that another account is using (pending or verified).
+        // A record that was rejected does not block the real holder from verifying later.
+        const takenByAnother = (await db.kyc.findByCnic(cleanCNIC))
+          .some(k => k.user_id !== req.user.id && (k.status === 'pending' || k.status === 'verified'));
+        if (takenByAnother) return null;
+
+        const previous = await db.kyc.findByUserId(req.user.id);
+
+        // Save document record
+        const kycRecord = await db.kyc.create({
+          user_id: req.user.id,
+          cnic_number: cleanCNIC,
+          license_number: cleanLicense,
+          cnic_front_path: frontFile.filename,
+          cnic_back_path: backFile.filename,
+          license_path: licFile.filename,
+          status: 'pending'
+        });
+
+        // Update user KYC status to pending
+        await db.users.update(req.user.id, {
+          kyc_status: 'pending'
+        });
+        return { kycRecord, previous };
+      });
+      if (!saved) {
         return reject(409, 'This CNIC is already registered to another WayFare account. If this is your CNIC, contact WayFare support.');
       }
-
-      const previous = db.kyc.findByUserId(req.user.id);
-
-      // Save document record
-      const kycRecord = db.kyc.create({
-        user_id: req.user.id,
-        cnic_number: cleanCNIC,
-        license_number: cleanLicense,
-        cnic_front_path: frontFile.filename,
-        cnic_back_path: backFile.filename,
-        license_path: licFile.filename,
-        status: 'pending'
-      });
+      const { kycRecord, previous } = saved;
 
       // Re-submission replaces the old record, so its files are no longer needed
       if (previous) {
         removeStoredKycFiles(previous);
       }
-
-      // Update user KYC status to pending
-      db.users.update(req.user.id, {
-        kyc_status: 'pending'
-      });
 
       return res.status(201).json({
         success: true,
@@ -134,9 +140,9 @@ router.post(
 /**
  * GET /api/kyc/status
  */
-router.get('/status', authenticate, (req, res) => {
-  const kyc = db.kyc.findByUserId(req.user.id);
-  const user = db.users.findById(req.user.id);
+router.get('/status', authenticate, async (req, res) => {
+  const kyc = await db.kyc.findByUserId(req.user.id);
+  const user = await db.users.findById(req.user.id);
 
   return res.json({
     success: true,
@@ -158,10 +164,10 @@ router.get('/status', authenticate, (req, res) => {
  * SECURE PROTECTED VIEWER: Only the document owner or an Admin can access
  * fileType: 'front' | 'back' | 'license'
  */
-router.get('/document/:docId/:fileType', authenticate, (req, res) => {
+router.get('/document/:docId/:fileType', authenticate, async (req, res) => {
   try {
     const { docId, fileType } = req.params;
-    const kyc = db.kyc.findById(docId);
+    const kyc = await db.kyc.findById(docId);
 
     if (!kyc) {
       return res.status(404).json({ success: false, message: 'KYC record not found.' });

@@ -127,7 +127,7 @@ class AIAssistant {
   static async chat(userMessage) {
     const text = ` ${String(userMessage || '').toLowerCase().replace(/\s+/g, ' ').trim()} `;
     const today = todayInKarachi();
-    const cars = db.cars.list({ status: 'available' });
+    const cars = await db.cars.list({ status: 'available' });
 
     // 1. Policy / how-to questions
     const info = infoReply(text, cars);
@@ -141,14 +141,18 @@ class AIAssistant {
     const longTrip = has(text, LONG_TRIP_WORDS);
 
     const range = dates ? { start: dates.start, end: addDays(dates.start, dates.days - 1) } : null;
-    const isFree = car => {
-      if (!range) return true;
-      try {
-        return BookingEngine.isCarAvailable(car.id, range.start, range.end).available;
-      } catch (err) {
-        return false;
+    // Availability is looked up once per car here, so the filters below can stay simple
+    const freeCarIds = new Set();
+    if (range) {
+      for (const car of cars) {
+        try {
+          if ((await BookingEngine.isCarAvailable(car.id, range.start, range.end)).available) freeCarIds.add(car.id);
+        } catch (err) {
+          // counts as not free
+        }
       }
-    };
+    }
+    const isFree = car => !range || freeCarIds.has(car.id);
 
     // 2. Questions about one specific car ("Is the Fortuner free tomorrow?")
     if (namedCar && !passengers && !budget && !category) {

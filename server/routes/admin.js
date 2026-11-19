@@ -12,13 +12,13 @@ router.use(authenticate, requireRole('admin'));
 /**
  * GET /api/admin/overview
  */
-router.get('/overview', (req, res) => {
+router.get('/overview', async (req, res) => {
   try {
-    const users = db.users.list({});
-    const cars = db.cars.list({});
-    const bookings = db.bookings.list({});
-    const kycDocs = db.kyc.list({});
-    const payments = db.payments.list();
+    const users = await db.users.list({});
+    const cars = await db.cars.list({});
+    const bookings = await db.bookings.list({});
+    const kycDocs = await db.kyc.list({});
+    const payments = await db.payments.list();
 
     // Volume counts trips that have started or finished; confirmed future trips are reported separately
     const sumPrice = list => list.reduce((sum, b) => sum + Number(b.total_price), 0);
@@ -56,10 +56,10 @@ router.get('/overview', (req, res) => {
 /**
  * GET /api/admin/kyc-queue
  */
-router.get('/kyc-queue', (req, res) => {
+router.get('/kyc-queue', async (req, res) => {
   try {
-    const queue = db.kyc.list({ status: 'pending' });
-    const usersById = new Map(db.users.list({}).map(u => [u.id, u]));
+    const queue = await db.kyc.list({ status: 'pending' });
+    const usersById = new Map((await db.users.list({})).map(u => [u.id, u]));
 
     const enriched = queue.map(doc => {
       const user = usersById.get(doc.user_id);
@@ -103,41 +103,43 @@ router.post('/kyc-review', async (req, res) => {
     }
     const rejection_reason = typeof rawReason === 'string' ? rawReason.trim().slice(0, 500) : '';
 
-    const doc = db.kyc.findById(kyc_id);
-    if (!doc) {
-      return res.status(404).json({ success: false, message: 'KYC record not found.' });
-    }
-
-    const user = db.users.findById(doc.user_id);
-    if (!user) {
-      return res.status(404).json({ success: false, message: 'Associated applicant user not found.' });
-    }
-
     const newStatus = action === 'approve' ? 'verified' : 'rejected';
 
-    // Update document record
-    const updatedDoc = db.kyc.update(doc.id, {
-      status: newStatus,
-      reviewed_by: req.user.id,
-      rejection_reason: action === 'reject' ? (rejection_reason || 'Documents failed verification checks.') : null
-    });
+    // The record is looked up, and the document and the user's status change together, in one transaction:
+    // a customer re-submitting KYC meanwhile replaces the record, and the review must not land on the user alone
+    const outcome = await db.withTransaction(async () => {
+      const doc = await db.kyc.findById(kyc_id);
+      if (!doc) return { error: 404, message: 'KYC record not found. The customer may have submitted new documents; reload the queue.' };
 
-    // Update user profile status
-    db.users.update(user.id, {
-      kyc_status: newStatus
-    });
+      const user = await db.users.findById(doc.user_id);
+      if (!user) return { error: 404, message: 'Associated applicant user not found.' };
 
-    // Dispatch notification to user
-    await NotificationService.sendKYCNotification({
-      user,
-      status: newStatus,
-      reason: rejection_reason
+      const saved = await db.kyc.update(doc.id, {
+        status: newStatus,
+        reviewed_by: req.user.id,
+        rejection_reason: action === 'reject' ? (rejection_reason || 'Documents failed verification checks.') : null
+      });
+      await db.users.update(user.id, { kyc_status: newStatus });
+      return { user, document: saved };
     });
+    if (outcome.error) {
+      return res.status(outcome.error).json({ success: false, message: outcome.message });
+    }
+
+    // The review is saved; a notification that can't be stored must not turn it into an error
+    let notified = true;
+    try {
+      await NotificationService.sendKYCNotification({ user: outcome.user, status: newStatus, reason: rejection_reason });
+    } catch (err) {
+      notified = false;
+      console.error('KYC review notification could not be stored:', err.message);
+    }
 
     return res.json({
       success: true,
-      message: `KYC document has been successfully ${newStatus.toUpperCase()}. Notification dispatched.`,
-      document: updatedDoc
+      message: `KYC document has been successfully ${newStatus.toUpperCase()}.` +
+        (notified ? ' Notification dispatched.' : ' The customer could not be notified.'),
+      document: outcome.document
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to process KYC review.' });
@@ -148,9 +150,9 @@ router.post('/kyc-review', async (req, res) => {
  * GET /api/admin/owner-applications
  * Fleet owners waiting for approval before they can list vehicles
  */
-router.get('/owner-applications', (req, res) => {
+router.get('/owner-applications', async (req, res) => {
   try {
-    const applications = db.users.list({ role: 'owner' })
+    const applications = (await db.users.list({ role: 'owner' }))
       .filter(u => ownerStatus(u) === 'pending')
       .map(u => ({
         id: u.id,
@@ -182,16 +184,26 @@ router.post('/owner-review', async (req, res) => {
       });
     }
 
-    const user = db.users.findById(user_id);
-    if (!user || user.role !== 'owner') {
-      return res.status(404).json({ success: false, message: 'Fleet owner account not found.' });
-    }
-
     const newStatus = action === 'approve' ? 'approved' : 'rejected';
     const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
-    const updated = db.users.update(user.id, { owner_status: newStatus, owner_reviewed_by: req.user.id });
 
-    await NotificationService.sendOwnerApplicationNotification({ user, status: newStatus, reason: cleanReason });
+    const outcome = await db.withTransaction(async () => {
+      const found = await db.users.findById(user_id);
+      if (!found || found.role !== 'owner') return null;
+      const saved = await db.users.update(found.id, { owner_status: newStatus, owner_reviewed_by: req.user.id });
+      return { user: found, updated: saved };
+    });
+    if (!outcome) {
+      return res.status(404).json({ success: false, message: 'Fleet owner account not found.' });
+    }
+    const { user, updated } = outcome;
+
+    // The decision is saved; a notification that can't be stored must not turn it into an error
+    try {
+      await NotificationService.sendOwnerApplicationNotification({ user, status: newStatus, reason: cleanReason });
+    } catch (err) {
+      console.error('Owner review notification could not be stored:', err.message);
+    }
 
     return res.json({
       success: true,
@@ -206,9 +218,9 @@ router.post('/owner-review', async (req, res) => {
 /**
  * GET /api/admin/users
  */
-router.get('/users', (req, res) => {
+router.get('/users', async (req, res) => {
   try {
-    const users = db.users.list({}).map(u => ({
+    const users = (await db.users.list({})).map(u => ({
       id: u.id,
       name: u.name,
       email: u.email,
@@ -228,9 +240,9 @@ router.get('/users', (req, res) => {
 /**
  * GET /api/admin/audit-notifications
  */
-router.get('/audit-notifications', (req, res) => {
+router.get('/audit-notifications', async (req, res) => {
   try {
-    const logs = db.notifications.list();
+    const logs = await db.notifications.list();
     return res.json({ success: true, count: logs.length, notifications: logs });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch notification logs.' });

@@ -30,7 +30,7 @@ async function seedDatabase({ log = console.log } = {}) {
 
   log('--- Seeding WayFare Database ---');
 
-  db.resetAll();
+  await db.resetAll();
   const removedFiles = clearUploadedFiles();
   log(`✓ Cleared existing data (${removedFiles} uploaded file(s) removed)`);
 
@@ -38,7 +38,7 @@ async function seedDatabase({ log = console.log } = {}) {
   const defaultHash = await bcrypt.hash('password123', 10);
 
   // 1. Seed Users
-  const customer = db.users.create({
+  const customer = await db.users.create({
     id: 'usr_customer_01',
     name: 'Ahsanullah Rauf',
     email: 'ahsan@wayfare.pk',
@@ -48,7 +48,7 @@ async function seedDatabase({ log = console.log } = {}) {
     kyc_status: 'verified'
   });
 
-  const customer2 = db.users.create({
+  const customer2 = await db.users.create({
     id: 'usr_customer_02',
     name: 'Saniya Raza',
     email: 'saniya@wayfare.pk',
@@ -58,7 +58,7 @@ async function seedDatabase({ log = console.log } = {}) {
     kyc_status: 'pending'
   });
 
-  const owner = db.users.create({
+  const owner = await db.users.create({
     id: 'usr_owner_01',
     name: 'Tariq Mahmood (Karachi Fleet Hub)',
     email: 'owner@karachimotors.pk',
@@ -69,7 +69,7 @@ async function seedDatabase({ log = console.log } = {}) {
     owner_status: 'approved'
   });
 
-  const admin = db.users.create({
+  const admin = await db.users.create({
     id: 'usr_admin_01',
     name: 'WayFare Executive Admin',
     email: 'admin@wayfare.pk',
@@ -82,7 +82,7 @@ async function seedDatabase({ log = console.log } = {}) {
   log('✓ Users seeded: Customer, Owner, Admin');
 
   // 2. Seed KYC records
-  db.kyc.create({
+  await db.kyc.create({
     id: 'kyc_doc_01',
     user_id: 'usr_customer_01',
     cnic_number: '42101-1234567-1',
@@ -93,7 +93,7 @@ async function seedDatabase({ log = console.log } = {}) {
     status: 'verified'
   });
 
-  db.kyc.create({
+  await db.kyc.create({
     id: 'kyc_doc_02',
     user_id: 'usr_customer_02',
     cnic_number: '42201-9876543-2',
@@ -287,12 +287,12 @@ async function seedDatabase({ log = console.log } = {}) {
   ];
 
   for (const car of sampleCars) {
-    db.cars.create(car);
+    await db.cars.create(car);
   }
   log(`✓ ${sampleCars.length} Karachi vehicles seeded`);
 
   // 4. Seed a completed sample booking and payment
-  const booking1 = db.bookings.create({
+  const booking1 = await db.bookings.create({
     id: 'WF-KHI-8192',
     car_id: 'car_corolla_01',
     customer_id: 'usr_customer_01',
@@ -313,7 +313,7 @@ async function seedDatabase({ log = console.log } = {}) {
   });
 
   // The owner recorded the return: on time, within the 450 km allowance, no damage, so the full deposit went back
-  db.bookings.update(booking1.id, {
+  await db.bookings.update(booking1.id, {
     returned_on: '2026-10-12',
     return_recorded_by: 'usr_owner_01',
     return_recorded_at: '2026-10-12T15:30:00.000Z',
@@ -332,7 +332,7 @@ async function seedDatabase({ log = console.log } = {}) {
     deposit_refunded_at: '2026-10-12T15:30:00.000Z'
   });
 
-  db.payments.create({
+  await db.payments.create({
     booking_id: 'WF-KHI-8192',
     amount: 28500,
     deposit_amount: 25000,
@@ -342,10 +342,10 @@ async function seedDatabase({ log = console.log } = {}) {
     status: 'completed',
     deposit_status: 'refunded'
   });
-  db.payments.updateByBookingId('WF-KHI-8192', { deposit_refund_amount: 25000, deposit_refunded_at: '2026-10-12T15:30:00.000Z' });
+  await db.payments.updateByBookingId('WF-KHI-8192', { deposit_refund_amount: 25000, deposit_refunded_at: '2026-10-12T15:30:00.000Z' });
 
   // 5. Seed Maintenance Log for Owner
-  db.maintenance.create({
+  await db.maintenance.create({
     car_id: 'car_corolla_01',
     service_type: '20,000 KM Periodic Service & Synthetic Oil Change',
     cost: 14500,
@@ -354,7 +354,7 @@ async function seedDatabase({ log = console.log } = {}) {
     status: 'completed'
   });
 
-  db.maintenance.create({
+  await db.maintenance.create({
     car_id: 'car_sportage_03',
     service_type: 'Front Brake Pads Replacement',
     cost: 18000,
@@ -364,7 +364,7 @@ async function seedDatabase({ log = console.log } = {}) {
   });
 
   // 6. Seed Notifications Log (AWS SES/SNS audit)
-  db.notifications.create({
+  await db.notifications.create({
     user_id: 'usr_customer_01',
     channel: 'ses_email',
     recipient: 'ahsan@wayfare.pk',
@@ -372,7 +372,7 @@ async function seedDatabase({ log = console.log } = {}) {
     body: 'Your booking for Toyota Corolla Altis Grande has been confirmed for Oct 10 - Oct 12.'
   });
 
-  db.notifications.create({
+  await db.notifications.create({
     user_id: 'usr_customer_01',
     channel: 'sns_sms',
     recipient: '+92 300 1234567',
@@ -380,7 +380,7 @@ async function seedDatabase({ log = console.log } = {}) {
     body: 'Reminder: your pickup is on Sat 10 Oct at the DHA Phase 6 hub. Booking: WF-KHI-8192.'
   });
 
-  db.notifications.create({
+  await db.notifications.create({
     user_id: 'usr_customer_01',
     channel: 'ses_email',
     recipient: 'ahsan@wayfare.pk',

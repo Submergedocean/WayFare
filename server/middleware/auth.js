@@ -10,7 +10,7 @@ function ownerStatus(user) {
 }
 
 // Verify JWT token from Authorization header
-function authenticate(req, res, next) {
+async function authenticate(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({
@@ -20,36 +20,9 @@ function authenticate(req, res, next) {
   }
 
   const token = authHeader.split(' ')[1];
+  let decoded;
   try {
-    const decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
-    const user = db.users.findById(decoded.id);
-
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid session: User account no longer exists.'
-      });
-    }
-
-    // A password change ends every older session (token_version goes up); "Log out" ends this one (its jti is revoked)
-    if ((decoded.tv || 0) !== (user.token_version || 0) || (decoded.jti && db.revokedTokens.has(decoded.jti))) {
-      return res.status(401).json({
-        success: false,
-        message: 'Your session has ended. Please sign in again.'
-      });
-    }
-    req.auth = { jti: decoded.jti || null, exp: decoded.exp || null };
-
-    req.user = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      kyc_status: user.kyc_status,
-      owner_status: ownerStatus(user)
-    };
-
-    next();
+    decoded = jwt.verify(token, config.jwtSecret, { algorithms: ['HS256'] });
   } catch (err) {
     if (err.name === 'TokenExpiredError') {
       return res.status(401).json({
@@ -62,6 +35,36 @@ function authenticate(req, res, next) {
       message: 'Invalid or forged authentication token.'
     });
   }
+
+  // The token is genuine. From here on a failure is the data layer's (answered as a server error by the error
+  // handler), never a reason to tell the browser its token is forged.
+  const user = await db.users.findById(decoded.id);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      message: 'Invalid session: User account no longer exists.'
+    });
+  }
+
+  // A password change ends every older session (token_version goes up); "Log out" ends this one (its jti is revoked)
+  if ((decoded.tv || 0) !== (user.token_version || 0) || (decoded.jti && await db.revokedTokens.has(decoded.jti))) {
+    return res.status(401).json({
+      success: false,
+      message: 'Your session has ended. Please sign in again.'
+    });
+  }
+  req.auth = { jti: decoded.jti || null, exp: decoded.exp || null };
+
+  req.user = {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    kyc_status: user.kyc_status,
+    owner_status: ownerStatus(user)
+  };
+
+  return next();
 }
 
 // Restrict access by roles

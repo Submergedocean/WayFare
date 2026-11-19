@@ -23,6 +23,7 @@ const PENDING_PAYMENT_TIMEOUT_MS = 15 * 60 * 1000;
 
 const REFRESH_INTERVAL_MS = 60 * 1000;
 let lastRefreshAt = 0;
+let refreshInFlight = null;
 
 /**
  * Pricing and availability policy: CALENDAR-DAY RENTAL.
@@ -52,56 +53,62 @@ class BookingEngine {
    * Cheap enough to run often; writes only when something changed.
    */
   static refreshStatuses(today = todayInKarachi()) {
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const bookings = db.bookings.list({});
-    const bookingUpdates = new Map();
+    // One transaction: the statuses read here must still be the stored ones when the updates are written
+    return db.withTransaction(async () => {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const bookings = await db.bookings.list({});
+      const bookingUpdates = new Map();
 
-    const stalePending = bookings.filter(b => b.status === 'pending_payment' &&
-      now - new Date(b.created_at) > PENDING_PAYMENT_TIMEOUT_MS);
-    const paidBookingIds = new Set();
-    if (stalePending.length > 0) {
-      for (const p of db.payments.list()) {
-        if (p.status === 'completed') paidBookingIds.add(p.booking_id);
+      const stalePending = bookings.filter(b => b.status === 'pending_payment' &&
+        now - new Date(b.created_at) > PENDING_PAYMENT_TIMEOUT_MS);
+      const paidBookingIds = new Set();
+      if (stalePending.length > 0) {
+        for (const p of await db.payments.list()) {
+          if (p.status === 'completed') paidBookingIds.add(p.booking_id);
+        }
       }
-    }
-    for (const b of stalePending) {
-      const updates = paidBookingIds.has(b.id)
-        ? { status: 'confirmed', payment_status: 'paid', paid_at: nowIso }
-        : { status: 'cancelled', payment_status: 'failed', cancelled_at: nowIso, cancel_reason: 'The payment was never completed.' };
-      bookingUpdates.set(b.id, updates);
-      Object.assign(b, updates);
-    }
-
-    for (const b of bookings) {
-      if (b.status === 'confirmed' && today >= b.start_date) {
-        const updates = { ...(bookingUpdates.get(b.id) || {}), status: 'active', started_at: nowIso };
+      for (const b of stalePending) {
+        const updates = paidBookingIds.has(b.id)
+          ? { status: 'confirmed', payment_status: 'paid', paid_at: nowIso }
+          : { status: 'cancelled', payment_status: 'failed', cancelled_at: nowIso, cancel_reason: 'The payment was never completed.' };
         bookingUpdates.set(b.id, updates);
-        b.status = 'active';
+        Object.assign(b, updates);
       }
-    }
-    if (bookingUpdates.size > 0) db.bookings.applyUpdates(bookingUpdates);
 
-    const completedPerCar = new Map();
-    for (const b of bookings) {
-      if (b.status === 'completed') completedPerCar.set(b.car_id, (completedPerCar.get(b.car_id) || 0) + 1);
-    }
-    const carUpdates = new Map();
-    for (const car of db.cars.list({ includeArchived: true })) {
-      const trips = completedPerCar.get(car.id) || 0;
-      if (car.total_trips !== trips) carUpdates.set(car.id, { total_trips: trips });
-    }
-    if (carUpdates.size > 0) db.cars.applyUpdates(carUpdates);
+      for (const b of bookings) {
+        if (b.status === 'confirmed' && today >= b.start_date) {
+          const updates = { ...(bookingUpdates.get(b.id) || {}), status: 'active', started_at: nowIso };
+          bookingUpdates.set(b.id, updates);
+          b.status = 'active';
+        }
+      }
+      if (bookingUpdates.size > 0) await db.bookings.applyUpdates(bookingUpdates);
 
-    lastRefreshAt = Date.now();
-    return { bookingsUpdated: bookingUpdates.size, carsUpdated: carUpdates.size };
+      const completedPerCar = new Map();
+      for (const b of bookings) {
+        if (b.status === 'completed') completedPerCar.set(b.car_id, (completedPerCar.get(b.car_id) || 0) + 1);
+      }
+      const carUpdates = new Map();
+      for (const car of await db.cars.list({ includeArchived: true })) {
+        const trips = completedPerCar.get(car.id) || 0;
+        if (car.total_trips !== trips) carUpdates.set(car.id, { total_trips: trips });
+      }
+      if (carUpdates.size > 0) await db.cars.applyUpdates(carUpdates);
+
+      lastRefreshAt = Date.now();
+      return { bookingsUpdated: bookingUpdates.size, carsUpdated: carUpdates.size };
+    });
   }
 
   // Throttled version used on every API request
-  static refreshStatusesIfDue() {
-    if (Date.now() - lastRefreshAt >= REFRESH_INTERVAL_MS) {
-      BookingEngine.refreshStatuses();
+  static async refreshStatusesIfDue() {
+    if (Date.now() - lastRefreshAt < REFRESH_INTERVAL_MS) return;
+    // Requests that arrive while a refresh is running wait for that one instead of starting their own
+    if (!refreshInFlight) {
+      refreshInFlight = BookingEngine.refreshStatuses().finally(() => { refreshInFlight = null; });
     }
+    await refreshInFlight;
   }
 
   /**
@@ -139,9 +146,9 @@ class BookingEngine {
    * the car. A trip whose return hasn't been recorded keeps holding the car past its scheduled return date,
    * because the car isn't back yet.
    */
-  static blockingBookings(carId, startDateStr, endDateStr, excludeBookingId = null) {
+  static async blockingBookings(carId, startDateStr, endDateStr, excludeBookingId = null) {
     const today = todayInKarachi();
-    return db.bookings.list({ car_id: carId }).filter(b => {
+    return (await db.bookings.list({ car_id: carId })).filter(b => {
       if (b.id === excludeBookingId || !BLOCKING_STATUSES.includes(b.status)) return false;
       const heldUntil = isOverdue(b, today) ? today : b.end_date;
       return startDateStr <= heldUntil && endDateStr >= b.start_date;
@@ -151,8 +158,8 @@ class BookingEngine {
   /**
    * Checks if car is available for the given date range
    */
-  static isCarAvailable(carId, startDateStr, endDateStr, excludeBookingId = null) {
-    const car = db.cars.findById(carId);
+  static async isCarAvailable(carId, startDateStr, endDateStr, excludeBookingId = null) {
+    const car = await db.cars.findById(carId);
     if (!car) {
       throw clientError(`Car with ID ${carId} not found.`, 404);
     }
@@ -171,7 +178,7 @@ class BookingEngine {
       return { available: false, reason: 'This car is not taking new bookings at the moment.' };
     }
 
-    const overlapping = BookingEngine.blockingBookings(carId, startDateStr, endDateStr, excludeBookingId);
+    const overlapping = await BookingEngine.blockingBookings(carId, startDateStr, endDateStr, excludeBookingId);
     if (overlapping.length > 0) {
       const b = overlapping[0];
       return {
@@ -209,90 +216,97 @@ class BookingEngine {
     carId, customerId, startDate, endDate, pickupLocation, dropoffLocation, specialRequests,
     paymentMethod, accountLast4, idempotencyKey = null
   }) {
-    if (idempotencyKey) {
-      // A booking whose payment failed doesn't count: retrying it with the same key should try again
-      const previous = db.bookings.list({ customer_id: customerId })
-        .find(b => b.idempotency_key === idempotencyKey && b.payment_status !== 'failed');
-      if (previous) {
-        if (previous.car_id !== carId || previous.start_date !== startDate || previous.end_date !== endDate) {
-          throw clientError('This request key was already used for a different booking. Reload the page and try again.', 422);
+    // Steps 1 and 2 are one transaction: nothing else reads or writes bookings until they are done
+    const saved = await db.withTransaction(async () => {
+      if (idempotencyKey) {
+        // A booking whose payment failed doesn't count: retrying it with the same key should try again
+        const previous = (await db.bookings.list({ customer_id: customerId }))
+          .find(b => b.idempotency_key === idempotencyKey && b.payment_status !== 'failed');
+        if (previous) {
+          if (previous.car_id !== carId || previous.start_date !== startDate || previous.end_date !== endDate) {
+            throw clientError('This request key was already used for a different booking. Reload the page and try again.', 422);
+          }
+          return BookingEngine.describe(previous, { replayed: true });
         }
-        return BookingEngine.describe(previous, { replayed: true });
       }
-    }
 
-    const { startStr, endStr, days } = this.validateDates(startDate, endDate);
+      const { startStr, endStr, days } = this.validateDates(startDate, endDate);
 
-    // Overlap collision verification. Everything from this check to saving the booking runs without
-    // pausing, so in a single server process no other request can slip in between.
-    const availability = this.isCarAvailable(carId, startStr, endStr);
-    if (!availability.available) {
-      throw clientError(availability.reason, 409);
-    }
+      // Overlap collision verification. This check and the save below run inside one transaction, so no other
+      // request can book the same car in between.
+      const availability = await this.isCarAvailable(carId, startStr, endStr);
+      if (!availability.available) {
+        throw clientError(availability.reason, 409);
+      }
 
-    const car = db.cars.findById(carId);
-    const customer = db.users.findById(customerId);
-    const price = BookingEngine.priceFor(car, days);
+      const car = await db.cars.findById(carId);
+      const customer = await db.users.findById(customerId);
+      const price = BookingEngine.priceFor(car, days);
 
-    const pending = db.bookings.create({
-      car_id: carId,
-      customer_id: customerId,
-      start_date: startStr,
-      end_date: endStr,
-      pickup_location: pickupLocation || car.location_area,
-      dropoff_location: dropoffLocation || car.location_area,
-      days,
-      daily_rate: price.dailyRate,
-      total_price: price.rentalTotal,
-      security_deposit: price.refundableDeposit,
-      // The mileage terms in force when the customer booked, so later edits to the car don't change this trip
-      mileage_limit_km: Number(car.mileage_limit_km) || 0,
-      excess_km_rate: Number(car.excess_km_rate) || 0,
-      status: 'pending_payment',
-      payment_status: 'pending',
-      deposit_status: 'held',
-      idempotency_key: idempotencyKey || null,
-      special_requests: specialRequests || ''
-    });
-
-    let booking;
-    let payment;
-    try {
-      // Simulated gateway: the payment is approved immediately. A real gateway would confirm it here.
-      const prefix = paymentMethod === 'jazzcash' ? 'JC' : paymentMethod === 'easypaisa' ? 'EP' : 'TX';
-      payment = db.payments.create({
-        booking_id: pending.id,
-        amount: price.rentalTotal,
-        deposit_amount: price.refundableDeposit,
-        payment_method: paymentMethod,
-        account_or_card_last4: accountLast4,
-        transaction_reference: `${prefix}-${crypto.randomInt(100000000, 1000000000)}`,
-        status: 'completed'
+      const pending = await db.bookings.create({
+        car_id: carId,
+        customer_id: customerId,
+        start_date: startStr,
+        end_date: endStr,
+        pickup_location: pickupLocation || car.location_area,
+        dropoff_location: dropoffLocation || car.location_area,
+        days,
+        daily_rate: price.dailyRate,
+        total_price: price.rentalTotal,
+        security_deposit: price.refundableDeposit,
+        // The mileage terms in force when the customer booked, so later edits to the car don't change this trip
+        mileage_limit_km: Number(car.mileage_limit_km) || 0,
+        excess_km_rate: Number(car.excess_km_rate) || 0,
+        status: 'pending_payment',
+        payment_status: 'pending',
+        deposit_status: 'held',
+        idempotency_key: idempotencyKey || null,
+        special_requests: specialRequests || ''
       });
-      // A trip that starts today is under way at once (the status refresh would do the same within a minute)
-      const paidAt = new Date().toISOString();
-      const startsToday = startStr <= todayInKarachi();
-      booking = db.bookings.update(pending.id, {
-        status: startsToday ? 'active' : 'confirmed',
-        payment_status: 'paid',
-        paid_at: paidAt,
-        ...(startsToday ? { started_at: paidAt } : {})
-      });
-    } catch (err) {
-      // Release the car: without a recorded payment the booking must not stand
+
+      let booking;
+      let payment;
       try {
-        if (payment) db.payments.updateByBookingId(pending.id, { status: 'failed' });
-        db.bookings.update(pending.id, {
-          status: 'cancelled',
-          payment_status: 'failed',
-          cancelled_at: new Date().toISOString(),
-          cancel_reason: 'The payment could not be recorded.'
+        // Simulated gateway: the payment is approved immediately. A real gateway would confirm it here.
+        const prefix = paymentMethod === 'jazzcash' ? 'JC' : paymentMethod === 'easypaisa' ? 'EP' : 'TX';
+        payment = await db.payments.create({
+          booking_id: pending.id,
+          amount: price.rentalTotal,
+          deposit_amount: price.refundableDeposit,
+          payment_method: paymentMethod,
+          account_or_card_last4: accountLast4,
+          transaction_reference: `${prefix}-${crypto.randomInt(100000000, 1000000000)}`,
+          status: 'completed'
         });
-      } catch (releaseErr) {
-        console.error('Could not release a booking whose payment failed (the next status refresh will):', releaseErr.message);
+        // A trip that starts today is under way at once (the status refresh would do the same within a minute)
+        const paidAt = new Date().toISOString();
+        const startsToday = startStr <= todayInKarachi();
+        booking = await db.bookings.update(pending.id, {
+          status: startsToday ? 'active' : 'confirmed',
+          payment_status: 'paid',
+          paid_at: paidAt,
+          ...(startsToday ? { started_at: paidAt } : {})
+        });
+      } catch (err) {
+        // Release the car: without a recorded payment the booking must not stand
+        try {
+          if (payment) await db.payments.updateByBookingId(pending.id, { status: 'failed' });
+          await db.bookings.update(pending.id, {
+            status: 'cancelled',
+            payment_status: 'failed',
+            cancelled_at: new Date().toISOString(),
+            cancel_reason: 'The payment could not be recorded.'
+          });
+        } catch (releaseErr) {
+          console.error('Could not release a booking whose payment failed (the next status refresh will):', releaseErr.message);
+        }
+        throw err;
       }
-      throw err;
-    }
+
+      return { booking, car, customer, payment, price };
+    });
+    if (saved.replayed) return saved;
+    const { booking, car, customer, payment, price } = saved;
 
     // From here on the booking stands. Notifications are best effort.
     try {
@@ -312,9 +326,9 @@ class BookingEngine {
   }
 
   // The same response shape for a booking that already exists (used when a request is repeated)
-  static describe(booking, { replayed = false } = {}) {
-    const car = db.cars.findById(booking.car_id);
-    const payment = db.payments.findByBookingId(booking.id)[0] || null;
+  static async describe(booking, { replayed = false } = {}) {
+    const car = await db.cars.findById(booking.car_id);
+    const payment = (await db.payments.findByBookingId(booking.id))[0] || null;
     return {
       booking,
       car,
@@ -365,10 +379,10 @@ class BookingEngine {
    * returnedOn defaults to today; it can't be before pickup or in the future.
    */
   // Checks that a return can be recorded for this booking on this date; returns { booking, returned }
-  static checkReturn(bookingId, returnedOn) {
-    BookingEngine.refreshStatuses(); // a trip whose pickup day has just arrived becomes 'active' first
+  static async checkReturn(bookingId, returnedOn) {
+    await BookingEngine.refreshStatuses(); // a trip whose pickup day has just arrived becomes 'active' first
 
-    const booking = db.bookings.findById(bookingId);
+    const booking = await db.bookings.findById(bookingId);
     if (!booking) throw clientError('Booking not found.', 404);
     if (booking.status !== 'active') {
       throw clientError(booking.status === 'confirmed'
@@ -385,35 +399,39 @@ class BookingEngine {
   }
 
   // What recording this return would settle, without saving anything (the owner's live preview)
-  static previewReturn({ bookingId, returnedOn, kmDriven = null, damageCharge = 0 }) {
-    const { booking, returned } = BookingEngine.checkReturn(bookingId, returnedOn);
+  static async previewReturn({ bookingId, returnedOn, kmDriven = null, damageCharge = 0 }) {
+    const { booking, returned } = await BookingEngine.checkReturn(bookingId, returnedOn);
     return { returned_on: returned, ...BookingEngine.settlementFor(booking, { returnedOn: returned, kmDriven, damageCharge }) };
   }
 
   static async recordReturn({ bookingId, recordedBy, returnedOn, kmDriven = null, damageCharge = 0, notes = '' }) {
-    const { booking, returned } = BookingEngine.checkReturn(bookingId, returnedOn);
-    const settlement = BookingEngine.settlementFor(booking, { returnedOn: returned, kmDriven, damageCharge });
-    const now = new Date().toISOString();
-    const updated = db.bookings.update(booking.id, {
-      ...settlement,
-      status: 'completed',
-      completed_at: now,
-      returned_on: returned,
-      return_recorded_by: recordedBy,
-      return_recorded_at: now,
-      return_notes: notes || '',
-      deposit_refunded_at: settlement.deposit_refund_amount > 0 ? now : null
+    // Checking the trip and settling it are one transaction, so a return can't be recorded twice
+    const { booking, updated, settlement } = await db.withTransaction(async () => {
+      const { booking, returned } = await BookingEngine.checkReturn(bookingId, returnedOn);
+      const settlement = BookingEngine.settlementFor(booking, { returnedOn: returned, kmDriven, damageCharge });
+      const now = new Date().toISOString();
+      const updated = await db.bookings.update(booking.id, {
+        ...settlement,
+        status: 'completed',
+        completed_at: now,
+        returned_on: returned,
+        return_recorded_by: recordedBy,
+        return_recorded_at: now,
+        return_notes: notes || '',
+        deposit_refunded_at: settlement.deposit_refund_amount > 0 ? now : null
+      });
+      await db.payments.updateByBookingId(booking.id, {
+        deposit_status: settlement.deposit_status,
+        deposit_refund_amount: settlement.deposit_refund_amount,
+        deposit_refunded_at: settlement.deposit_refund_amount > 0 ? now : null
+      });
+      await BookingEngine.refreshStatuses(); // trip counts include this trip right away
+      return { booking, updated, settlement };
     });
-    db.payments.updateByBookingId(booking.id, {
-      deposit_status: settlement.deposit_status,
-      deposit_refund_amount: settlement.deposit_refund_amount,
-      deposit_refunded_at: settlement.deposit_refund_amount > 0 ? now : null
-    });
-    BookingEngine.refreshStatuses(); // trip counts include this trip right away
 
     try {
-      const customer = db.users.findById(booking.customer_id);
-      const car = db.cars.findById(booking.car_id);
+      const customer = await db.users.findById(booking.customer_id);
+      const car = await db.cars.findById(booking.car_id);
       if (customer && car) await NotificationService.sendReturnSettlement({ user: customer, booking: updated, car });
     } catch (err) {
       console.error(`Return for ${booking.id} was recorded, but its notification could not be sent:`, err.message);

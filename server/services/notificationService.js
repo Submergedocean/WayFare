@@ -19,7 +19,7 @@ Booking ID: ${booking.id}
 Thank you for choosing WayFare!`;
 
     // Persist notification log
-    const record = db.notifications.create({
+    const record = await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
@@ -42,7 +42,7 @@ Thank you for choosing WayFare!`;
    */
   static async sendSmsAlert({ user, phone, message }) {
     const title = 'WayFare SMS Alert';
-    const record = db.notifications.create({
+    const record = await db.notifications.create({
       user_id: user ? user.id : 'system',
       channel: 'sns_sms',
       recipient: phone,
@@ -68,7 +68,7 @@ Thank you for choosing WayFare!`;
       ? `Hello ${user.name}, your government CNIC and Driving License verification has been APPROVED. You can now book any car seamlessly on WayFare!`
       : `Hello ${user.name}, your KYC documents could not be verified. Reason: ${reason || 'Document unreadable or invalid'}. Please re-upload your valid CNIC front, back and driving license.`;
 
-    return db.notifications.create({
+    return await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
@@ -91,7 +91,7 @@ Thank you for choosing WayFare!`;
       : `Your full deposit of ${rs(booking.security_deposit)} has been refunded.`);
     if (booking.amount_due > 0) lines.push(`Amount still due: ${rs(booking.amount_due)}. WayFare will contact you.`);
 
-    return db.notifications.create({
+    return await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
@@ -105,7 +105,7 @@ Thank you for choosing WayFare!`;
    */
   static async sendOwnerApplicationNotification({ user, status, reason }) {
     const approved = status === 'approved';
-    return db.notifications.create({
+    return await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,

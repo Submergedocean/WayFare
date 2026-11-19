@@ -380,6 +380,8 @@ const OwnerDashboardModule = {
         try {
           await API.post(`/fleet/cars/${encodeURIComponent(carId)}/photo`, form);
         } catch (err) {
+          // The vehicle itself is saved: show it in the table now, even if the form is closed without retrying
+          this.loadDashboard();
           throw new Error(`The vehicle was saved, but the photo was not: ${err.message}`);
         }
       }
