@@ -42,6 +42,20 @@ const AuthState = {
       });
     });
 
+    // Keep open browser tabs in sync when another tab signs out, signs in or switches demo personas
+    window.addEventListener('storage', async (e) => {
+      if (e.key !== 'wayfare_token') return;
+      if (!e.newValue) {
+        this.currentUser = null;
+        this.activeRole = null;
+        this.updateUI();
+        window.dispatchEvent(new CustomEvent('auth:changed', { detail: null }));
+        return;
+      }
+      await this.refreshUser();
+      window.dispatchEvent(new CustomEvent('auth:changed', { detail: this.currentUser }));
+    });
+
     loginForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const submitBtn = document.getElementById('btn-submit-login');

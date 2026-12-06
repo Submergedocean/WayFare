@@ -3,11 +3,16 @@
 //   in memory and would overwrite the other's changes
 // - production refuses to run with the demo accounts' published password still in place
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const db = require('../db');
 
 const LOCK_FILE = '.server.lock';
+const LOCK_HEARTBEAT_MS = 30 * 1000;
+const LOCK_STALE_MS = 2 * 60 * 1000;
+const HOSTNAME = os.hostname();
 
 // Accounts created by `npm run seed`, whose password (password123) is printed in the README
 const SEEDED_ACCOUNTS = ['ahsan@wayfare.pk', 'saniya@wayfare.pk', 'owner@karachimotors.pk', 'admin@wayfare.pk'];
@@ -22,17 +27,56 @@ function isRunning(pid) {
   }
 }
 
+function isLiveLockHolder(holder, nowMs = Date.now()) {
+  if (!holder || !Number.isInteger(holder.pid)) return false;
+  // When the lock carries a different hostname (another container on a shared volume, or this Mac after a network
+  // change), PID checks don't apply across hosts; treat it as live only while its heartbeat is fresh (< 2 min).
+  if (holder.hostname && holder.hostname !== HOSTNAME) {
+    const lastBeat = Date.parse(holder.updated_at || holder.started_at || '');
+    return Number.isFinite(lastBeat) && (nowMs - lastBeat) < LOCK_STALE_MS;
+  }
+  return holder.pid !== process.pid && isRunning(holder.pid);
+}
+
+/**
+ * Ensures no active WayFare server currently holds the data folder (used by CLI maintenance scripts such as seed).
+ */
+function assertDataUnlocked(dataDir, nowMs = Date.now()) {
+  const lockPath = path.join(dataDir, LOCK_FILE);
+  if (!fs.existsSync(lockPath)) return;
+  let holder = null;
+  try {
+    holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch (err) {
+    return;
+  }
+  if (isLiveLockHolder(holder, nowMs)) {
+    const error = new Error(`A running WayFare server (process ${holder.pid}) is currently using ${dataDir}. Stop the server before seeding.`);
+    error.code = 'DATA_DIR_LOCKED';
+    throw error;
+  }
+}
+
 /**
  * Claims the data folder for this process. Throws when another running server holds it; a lock left behind by a
- * server that crashed is replaced. The lock is removed when this process exits.
+ * server that crashed is replaced. The lock is refreshed periodically and removed when this process exits.
  */
 function acquireDataLock(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   const lockPath = path.join(dataDir, LOCK_FILE);
+  const instanceId = crypto.randomUUID();
+  const startedAt = new Date().toISOString();
+  const lockPayload = () => JSON.stringify({
+    pid: process.pid,
+    hostname: os.hostname(),
+    instance_id: instanceId,
+    started_at: startedAt,
+    updated_at: new Date().toISOString()
+  });
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }), { flag: 'wx' });
+      fs.writeFileSync(lockPath, lockPayload(), { flag: 'wx' });
       break;
     } catch (err) {
       if (err.code !== 'EEXIST' || attempt === 1) throw err;
@@ -42,7 +86,7 @@ function acquireDataLock(dataDir) {
       } catch (readErr) {
         // unreadable lock: treat it as stale
       }
-      if (holder && Number.isInteger(holder.pid) && holder.pid !== process.pid && isRunning(holder.pid)) {
+      if (isLiveLockHolder(holder)) {
         const error = new Error(`Another WayFare server (process ${holder.pid}) is already using the data folder ${dataDir}. ` +
           `Stop that server first (or use a different DATA_DIR). If no server is running, delete ${lockPath}.`);
         error.code = 'DATA_DIR_LOCKED';
@@ -52,10 +96,27 @@ function acquireDataLock(dataDir) {
     }
   }
 
-  const release = () => {
+  const heartbeat = setInterval(() => {
     try {
       const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      if (holder.pid === process.pid) fs.rmSync(lockPath, { force: true });
+      if (holder.instance_id === instanceId) {
+        const tmp = `${lockPath}.tmp.${process.pid}`;
+        fs.writeFileSync(tmp, lockPayload());
+        fs.renameSync(tmp, lockPath);
+      }
+    } catch (err) {
+      // lock removed on shutdown
+    }
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref();
+
+  const release = () => {
+    clearInterval(heartbeat);
+    try {
+      const holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (holder.instance_id ? holder.instance_id === instanceId : holder.pid === process.pid) {
+        fs.rmSync(lockPath, { force: true });
+      }
     } catch (err) {
       // already gone
     }
@@ -81,4 +142,4 @@ async function assertNoSeededPasswords({ isProduction }) {
   }
 }
 
-module.exports = { acquireDataLock, assertNoSeededPasswords, LOCK_FILE, SEEDED_ACCOUNTS };
+module.exports = { acquireDataLock, assertDataUnlocked, assertNoSeededPasswords, LOCK_FILE, SEEDED_ACCOUNTS };

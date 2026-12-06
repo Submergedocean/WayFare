@@ -115,6 +115,21 @@ Thank you for choosing WayFare!`;
         : `Hello ${user.name}, your fleet partner application was not approved. Reason: ${reason || 'Not specified'}.`
     });
   }
+
+  /**
+   * Tells a customer their confirmed booking had to be cancelled by the platform and refunded in full
+   */
+  static async sendBookingCancellation({ user, booking, car, reason }) {
+    const rs = n => `Rs ${Number(n || 0).toLocaleString('en-US')}`;
+    const carLabel = car ? `${car.title} (${car.plate_number})` : booking.car_id;
+    return await db.notifications.create({
+      user_id: user.id,
+      channel: 'ses_email',
+      recipient: user.email,
+      title: `WayFare Booking Cancelled & Refunded: ${booking.id}`,
+      body: `Hello ${user.name}, your booking ${booking.id} for ${carLabel} (${booking.start_date} to ${booking.end_date}) had to be cancelled: ${reason} Your rental payment (${rs(booking.total_price)}) and security deposit (${rs(booking.security_deposit)}) have been marked for full refund.`
+    });
+  }
 }
 
 module.exports = NotificationService;

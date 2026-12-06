@@ -6,8 +6,10 @@ const AdminDashboardModule = {
   init() {
     const viewer = document.getElementById('admin-doc-viewer-modal');
     viewer.addEventListener('modal:closed', () => {
-      this.docObjectURLs.forEach(url => URL.revokeObjectURL(url));
+      const toRevoke = this.docObjectURLs;
       this.docObjectURLs = [];
+      // Delay revoking object URLs so a PDF just opened in a separate tab can finish loading/printing
+      setTimeout(() => toRevoke.forEach(url => URL.revokeObjectURL(url)), 60 * 1000);
     });
 
     document.getElementById('admin-kyc-table-body').addEventListener('click', (e) => {

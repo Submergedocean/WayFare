@@ -2,6 +2,8 @@
 // Counters live in this process only: with several instances behind a load balancer each one counts separately,
 // so production deployments should add an AWS WAF rate-based rule in front as the shared limit.
 
+const MAX_BUCKETS = 10000;
+
 function rateLimiter({ name, windowMs = 60 * 1000, max = 30, message = 'Too many requests. Please try again later.' }) {
   if (!name) {
     throw new Error('rateLimiter requires a unique name so separate limiters never share counters.');
@@ -28,6 +30,11 @@ function rateLimiter({ name, windowMs = 60 * 1000, max = 30, message = 'Too many
     let record = clientBuckets.get(key);
 
     if (!record || now > record.resetTime) {
+      if (!record && clientBuckets.size >= MAX_BUCKETS) {
+        // Evict oldest key so distributed IP sprays cannot grow memory without bound
+        const oldestKey = clientBuckets.keys().next().value;
+        if (oldestKey !== undefined) clientBuckets.delete(oldestKey);
+      }
       record = { count: 1, resetTime: now + windowMs };
       clientBuckets.set(key, record);
       return next();

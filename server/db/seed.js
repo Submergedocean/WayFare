@@ -393,10 +393,14 @@ async function seedDatabase({ log = console.log } = {}) {
 }
 
 if (require.main === module) {
-  seedDatabase().catch(err => {
-    console.error('Seeding error:', err.message || err);
-    process.exit(1);
-  });
+  const { assertDataUnlocked } = require('../services/startupChecks');
+  Promise.resolve()
+    .then(() => assertDataUnlocked(config.dataDir))
+    .then(() => seedDatabase())
+    .catch(err => {
+      console.error('Seeding error:', err.message || err);
+      process.exit(1);
+    });
 }
 
 module.exports = { seedDatabase };

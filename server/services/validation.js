@@ -109,16 +109,22 @@ function checkField(rule, raw) {
     case 'image_url':
     case 'https_url': {
       if (typeof raw !== 'string' || raw.length > rule.max) return { error: `${label} must be a URL of at most ${rule.max} characters.` };
-      if (rule.type === 'image_url' && (raw.trim() === DEFAULT_CAR_IMAGE || INTERNAL_IMAGE.test(raw.trim()))) {
-        return { value: raw.trim() };
+      const trimmed = raw.trim();
+      if (rule.type === 'image_url' && (trimmed === DEFAULT_CAR_IMAGE || INTERNAL_IMAGE.test(trimmed))) {
+        return { value: trimmed };
       }
       let parsed;
       try {
-        parsed = new URL(raw.trim());
+        parsed = new URL(trimmed);
       } catch (e) {
         return { error: `${label} must be a valid URL.` };
       }
       if (parsed.protocol !== 'https:') return { error: `${label} must start with https://.` };
+      if (parsed.username || parsed.password) return { error: `${label} must not contain credentials.` };
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host.endsWith('.local') || host.startsWith('[') || /^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
+        return { error: `${label} must use a public HTTPS domain name.` };
+      }
       return { value: parsed.href };
     }
 
@@ -181,13 +187,20 @@ function validate(rules, input, { mode = 'create', fields = Object.keys(rules) }
 
 function validateNewCar(body) {
   // New listings always start as available; status is not taken from the request
-  return validate(CAR_RULES, body, { mode: 'create', fields: Object.keys(CAR_RULES).filter(f => f !== 'status') });
+  const clean = validate(CAR_RULES, body, { mode: 'create', fields: Object.keys(CAR_RULES).filter(f => f !== 'status') });
+  if (clean.image_url && INTERNAL_IMAGE.test(clean.image_url)) {
+    throw new ValidationError(['Upload the car photo after saving, or provide an https:// URL.']);
+  }
+  return clean;
 }
 
-function validateCarUpdate(body) {
+function validateCarUpdate(body, { carId = null } = {}) {
   const clean = validate(CAR_RULES, body, { mode: 'update', fields: CAR_UPDATABLE_FIELDS });
   if (Object.keys(clean).length === 0) {
     throw new ValidationError([`Provide at least one field to update: ${CAR_UPDATABLE_FIELDS.join(', ')}.`]);
+  }
+  if (carId && clean.image_url && INTERNAL_IMAGE.test(clean.image_url) && !clean.image_url.startsWith(`/api/cars/${carId}/photo`)) {
+    throw new ValidationError(['Image URL cannot point to another vehicle\'s uploaded photo.']);
   }
   return clean;
 }

@@ -13,6 +13,7 @@ function clientError(message, status = 400) {
 // The frontend date pickers use the same numbers (BOOKING_RULES in public/js/api.js); the server is the authority.
 const MAX_RENTAL_DAYS = 30;     // longest single rental, in calendar days
 const MAX_ADVANCE_DAYS = 365;   // how far ahead a pickup date may be
+const MAX_KM_PER_DAY = 2000;    // physical plausibility ceiling when recording odometer km on return
 
 // Used only when a car record has no deposit at all. A deposit of 0 is a real value and is kept (`??`, not `||`).
 const DEFAULT_SECURITY_DEPOSIT = 15000;
@@ -46,15 +47,19 @@ const BLOCKING_STATUSES = ['pending_payment', 'confirmed', 'active'];
 class BookingEngine {
   /**
    * Keeps stored statuses in line with today's date:
-   * - confirmed bookings whose pickup day has come become 'active'
+   * - confirmed bookings whose pickup day has come become 'active', unless the previous trip on that car is still
+   *   out (then they wait, and start as soon as the car is back while their dates are still running)
+   * - a confirmed booking is never started after its return date: it is cancelled and refunded in full instead
    * - bookings stuck in 'pending_payment' (the server stopped mid-booking) are confirmed if their payment exists,
    *   otherwise cancelled so they stop blocking the car
    * - each car's trip count is the number of completed (returned) trips
    * Cheap enough to run often; writes only when something changed.
    */
-  static refreshStatuses(today = todayInKarachi()) {
+  static async refreshStatuses(today = todayInKarachi()) {
+    const autoCancelledToNotify = [];
+
     // One transaction: the statuses read here must still be the stored ones when the updates are written
-    return db.withTransaction(async () => {
+    const stats = await db.withTransaction(async () => {
       const now = new Date();
       const nowIso = now.toISOString();
       const bookings = await db.bookings.list({});
@@ -76,29 +81,101 @@ class BookingEngine {
         Object.assign(b, updates);
       }
 
-      for (const b of bookings) {
-        if (b.status === 'confirmed' && today >= b.start_date) {
-          const updates = { ...(bookingUpdates.get(b.id) || {}), status: 'active', started_at: nowIso };
+      const cars = await db.cars.list({ includeArchived: true });
+      const carsById = new Map(cars.map(c => [c.id, c]));
+      const activeCarIds = new Set(bookings.filter(b => b.status === 'active').map(b => b.car_id));
+      const refundedBookingIds = [];
+
+      // Process in pickup-date order so an earlier trip claims the car before a later one
+      const ordered = [...bookings].sort((a, b) => (a.start_date < b.start_date ? -1 : a.start_date > b.start_date ? 1 : 0));
+
+      for (const b of ordered) {
+        if (b.status !== 'confirmed' || today < b.start_date) continue;
+
+        // BUG-34 / BUG-40: a confirmed booking is never started after its return date. It would be overdue at once and
+        // charged late fees for days the customer never had the car. This happens when the previous renter kept the car
+        // past this booking's dates, or when no status refresh ran during them (server off). Cancel and refund instead.
+        if (today > b.end_date) {
+          const wasPaid = b.payment_status === 'paid';
+          const reason = b.held_by_overdue || activeCarIds.has(b.car_id)
+            ? 'The vehicle was not returned from its previous trip in time for your booking.'
+            : 'Your booking period ended before the trip was started.';
+          const updates = {
+            ...(bookingUpdates.get(b.id) || {}),
+            status: 'cancelled',
+            payment_status: wasPaid ? 'refunded' : b.payment_status,
+            ...(wasPaid ? { deposit_status: 'refunded', deposit_refunded_at: nowIso } : {}),
+            cancelled_at: nowIso,
+            cancel_reason: reason
+          };
           bookingUpdates.set(b.id, updates);
-          b.status = 'active';
+          Object.assign(b, updates);
+          if (wasPaid) refundedBookingIds.push(b.id);
+          autoCancelledToNotify.push({ booking: { ...b }, car: carsById.get(b.car_id) || null, reason });
+          continue;
         }
+
+        // The previous trip on this car is still out (its renter is late): keep waiting as 'confirmed'. Meanwhile the
+        // customer can cancel online for a full refund (handover_delayed in booking responses).
+        if (activeCarIds.has(b.car_id)) {
+          if (!b.held_by_overdue) {
+            const updates = { ...(bookingUpdates.get(b.id) || {}), held_by_overdue: true };
+            bookingUpdates.set(b.id, updates);
+            b.held_by_overdue = true;
+          }
+          continue;
+        }
+
+        // BUG-35: pausing a car ('maintenance' / 'rented') stops NEW bookings only; existing confirmed bookings still
+        // start on their pickup day unless another active trip holds the car
+        const car = carsById.get(b.car_id);
+        if (!car || car.archived) continue;
+
+        // BUG-39: the car is free, so the trip starts now, also when it waited past its pickup day for the car to come
+        // back. The return date stays the same, so late days still count only after end_date.
+        const updates = { ...(bookingUpdates.get(b.id) || {}), status: 'active', started_at: nowIso };
+        bookingUpdates.set(b.id, updates);
+        b.status = 'active';
+        activeCarIds.add(b.car_id);
       }
+
       if (bookingUpdates.size > 0) await db.bookings.applyUpdates(bookingUpdates);
+      if (refundedBookingIds.length > 0) {
+        await db.payments.updateForBookings(refundedBookingIds, {
+          status: 'refunded',
+          refunded_at: nowIso,
+          deposit_status: 'refunded',
+          deposit_refunded_at: nowIso
+        });
+      }
 
       const completedPerCar = new Map();
       for (const b of bookings) {
         if (b.status === 'completed') completedPerCar.set(b.car_id, (completedPerCar.get(b.car_id) || 0) + 1);
       }
       const carUpdates = new Map();
-      for (const car of await db.cars.list({ includeArchived: true })) {
+      for (const car of cars) {
         const trips = completedPerCar.get(car.id) || 0;
         if (car.total_trips !== trips) carUpdates.set(car.id, { total_trips: trips });
       }
       if (carUpdates.size > 0) await db.cars.applyUpdates(carUpdates);
 
-      lastRefreshAt = Date.now();
+      // BUG-37: mark refresh complete and dispatch any auto-cancellation notices only once the outermost transaction commits
+      db.onCommit(async () => {
+        lastRefreshAt = Date.now();
+        for (const { booking, car, reason } of autoCancelledToNotify) {
+          try {
+            const user = await db.users.findById(booking.customer_id);
+            if (user) await NotificationService.sendBookingCancellation({ user, booking, car, reason });
+          } catch (err) {
+            console.error(`Auto-cancellation notice for ${booking.id} could not be stored:`, err.message);
+          }
+        }
+      });
       return { bookingsUpdated: bookingUpdates.size, carsUpdated: carUpdates.size };
     });
+
+    return stats;
   }
 
   // Throttled version used on every API request
@@ -223,6 +300,9 @@ class BookingEngine {
         const previous = (await db.bookings.list({ customer_id: customerId }))
           .find(b => b.idempotency_key === idempotencyKey && b.payment_status !== 'failed');
         if (previous) {
+          if (previous.status === 'cancelled') {
+            throw clientError('This request key belongs to a cancelled booking. Reload the page to make a new booking.', 422);
+          }
           if (previous.car_id !== carId || previous.start_date !== startDate || previous.end_date !== endDate) {
             throw clientError('This request key was already used for a different booking. Reload the page and try again.', 422);
           }
@@ -232,6 +312,14 @@ class BookingEngine {
 
       const { startStr, endStr, days } = this.validateDates(startDate, endDate);
 
+      const car = await db.cars.findById(carId);
+      if (!car) {
+        throw clientError(`Car with ID ${carId} not found.`, 404);
+      }
+      if (car.owner_id === customerId) {
+        throw clientError('You cannot book your own vehicle.', 400);
+      }
+
       // Overlap collision verification. This check and the save below run inside one transaction, so no other
       // request can book the same car in between.
       const availability = await this.isCarAvailable(carId, startStr, endStr);
@@ -239,8 +327,10 @@ class BookingEngine {
         throw clientError(availability.reason, 409);
       }
 
-      const car = await db.cars.findById(carId);
       const customer = await db.users.findById(customerId);
+      if (!customer) {
+        throw clientError('Customer account not found.', 401);
+      }
       const price = BookingEngine.priceFor(car, days);
 
       const pending = await db.bookings.create({
@@ -278,7 +368,7 @@ class BookingEngine {
           transaction_reference: `${prefix}-${crypto.randomInt(100000000, 1000000000)}`,
           status: 'completed'
         });
-        // A trip that starts today is under way at once (the status refresh would do the same within a minute)
+        // A trip that starts today is under way at once (isCarAvailable already verified no active trip holds the car)
         const paidAt = new Date().toISOString();
         const startsToday = startStr <= todayInKarachi();
         booking = await db.bookings.update(pending.id, {
@@ -288,7 +378,7 @@ class BookingEngine {
           ...(startsToday ? { started_at: paidAt } : {})
         });
       } catch (err) {
-        // Release the car: without a recorded payment the booking must not stand
+        // Release the car and commit the cancelled/failed record (do not throw inside withTransaction, which would roll it back)
         try {
           if (payment) await db.payments.updateByBookingId(pending.id, { status: 'failed' });
           await db.bookings.update(pending.id, {
@@ -299,12 +389,14 @@ class BookingEngine {
           });
         } catch (releaseErr) {
           console.error('Could not release a booking whose payment failed (the next status refresh will):', releaseErr.message);
+          throw err;
         }
-        throw err;
+        return { paymentFailed: err };
       }
 
       return { booking, car, customer, payment, price };
     });
+    if (saved.paymentFailed) throw saved.paymentFailed;
     if (saved.replayed) return saved;
     const { booking, car, customer, payment, price } = saved;
 
@@ -359,6 +451,7 @@ class BookingEngine {
     const deductions = lateFee + excessKmCharge + damageCharge;
     const deposit = Number(booking.security_deposit) || 0;
     const refund = Math.max(0, deposit - deductions);
+    const withheld = Math.min(deposit, deductions);
     return {
       late_days: lateDays,
       late_fee: lateFee,
@@ -368,6 +461,7 @@ class BookingEngine {
       excess_km_charge: excessKmCharge,
       damage_charge: damageCharge,
       deposit_deductions: deductions,
+      deposit_withheld: withheld,
       deposit_refund_amount: refund,
       amount_due: Math.max(0, deductions - deposit),
       deposit_status: deductions === 0 ? 'refunded' : refund > 0 ? 'partially_refunded' : 'withheld'
@@ -379,7 +473,7 @@ class BookingEngine {
    * returnedOn defaults to today; it can't be before pickup or in the future.
    */
   // Checks that a return can be recorded for this booking on this date; returns { booking, returned }
-  static async checkReturn(bookingId, returnedOn) {
+  static async checkReturn(bookingId, returnedOn, kmDriven = null) {
     await BookingEngine.refreshStatuses(); // a trip whose pickup day has just arrived becomes 'active' first
 
     const booking = await db.bookings.findById(bookingId);
@@ -395,19 +489,27 @@ class BookingEngine {
     if (!parseDateOnly(returned)) throw clientError('Return date must be a real date (YYYY-MM-DD).');
     if (returned < booking.start_date) throw clientError('The return date cannot be before the pickup date.');
     if (returned > today) throw clientError('The return date cannot be in the future.');
+
+    if (kmDriven !== null && kmDriven !== undefined) {
+      const daysHeld = Math.max(Number(booking.days) || 1, rentalDays(booking.start_date, returned));
+      const maxPlausibleKm = daysHeld * MAX_KM_PER_DAY;
+      if (kmDriven > maxPlausibleKm) {
+        throw clientError(`Kilometres driven cannot exceed ${maxPlausibleKm.toLocaleString('en-US')} km for a ${daysHeld}-day trip.`, 400);
+      }
+    }
     return { booking, returned };
   }
 
   // What recording this return would settle, without saving anything (the owner's live preview)
   static async previewReturn({ bookingId, returnedOn, kmDriven = null, damageCharge = 0 }) {
-    const { booking, returned } = await BookingEngine.checkReturn(bookingId, returnedOn);
+    const { booking, returned } = await BookingEngine.checkReturn(bookingId, returnedOn, kmDriven);
     return { returned_on: returned, ...BookingEngine.settlementFor(booking, { returnedOn: returned, kmDriven, damageCharge }) };
   }
 
   static async recordReturn({ bookingId, recordedBy, returnedOn, kmDriven = null, damageCharge = 0, notes = '' }) {
     // Checking the trip and settling it are one transaction, so a return can't be recorded twice
     const { booking, updated, settlement } = await db.withTransaction(async () => {
-      const { booking, returned } = await BookingEngine.checkReturn(bookingId, returnedOn);
+      const { booking, returned } = await BookingEngine.checkReturn(bookingId, returnedOn, kmDriven);
       const settlement = BookingEngine.settlementFor(booking, { returnedOn: returned, kmDriven, damageCharge });
       const now = new Date().toISOString();
       const updated = await db.bookings.update(booking.id, {
@@ -425,7 +527,9 @@ class BookingEngine {
         deposit_refund_amount: settlement.deposit_refund_amount,
         deposit_refunded_at: settlement.deposit_refund_amount > 0 ? now : null
       });
-      await BookingEngine.refreshStatuses(); // trip counts include this trip right away
+      // Re-run status refresh now that this car is back: updates total_trips, cancels/refunds any held-back booking
+      // whose dates have already passed, or starts a same-day booking waiting for this car
+      await BookingEngine.refreshStatuses();
       return { booking, updated, settlement };
     });
 

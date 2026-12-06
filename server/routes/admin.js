@@ -114,6 +114,15 @@ router.post('/kyc-review', async (req, res) => {
       const user = await db.users.findById(doc.user_id);
       if (!user) return { error: 404, message: 'Associated applicant user not found.' };
 
+      if (action === 'approve') {
+        // Re-verify CNIC uniqueness at approval time in case an earlier rejected submission is reviewed later
+        const takenByAnother = (await db.kyc.findByCnic(doc.cnic_number))
+          .some(k => k.user_id !== doc.user_id && (k.status === 'pending' || k.status === 'verified'));
+        if (takenByAnother) {
+          return { error: 409, message: 'Another WayFare account is already pending or verified with this CNIC.' };
+        }
+      }
+
       const saved = await db.kyc.update(doc.id, {
         status: newStatus,
         reviewed_by: req.user.id,
@@ -191,18 +200,77 @@ router.post('/owner-review', async (req, res) => {
       const found = await db.users.findById(user_id);
       if (!found || found.role !== 'owner') return null;
       const saved = await db.users.update(found.id, { owner_status: newStatus, owner_reviewed_by: req.user.id });
-      return { user: found, updated: saved };
+
+      const ownerCars = await db.cars.list({ owner_id: found.id, includeArchived: true });
+      const carsById = new Map(ownerCars.map(c => [c.id, c]));
+      const carUpdates = new Map();
+      const cancelledForNotify = [];
+
+      if (newStatus === 'rejected') {
+        // Pause available vehicles so no new bookings can be made, and cancel + refund any unstarted bookings
+        for (const car of ownerCars) {
+          if (!car.archived && car.status === 'available') {
+            carUpdates.set(car.id, { status: 'rented', paused_by_rejection: true });
+          }
+        }
+        const nowIso = new Date().toISOString();
+        const bookingUpdates = new Map();
+        const refundedBookingIds = [];
+        const cancelReason = 'The fleet partner account was suspended by WayFare.';
+        for (const b of await db.bookings.list({})) {
+          if (!carsById.has(b.car_id) || !['confirmed', 'pending_payment'].includes(b.status)) continue;
+          const wasPaid = b.payment_status === 'paid';
+          const fields = {
+            status: 'cancelled',
+            payment_status: wasPaid ? 'refunded' : b.payment_status,
+            ...(wasPaid ? { deposit_status: 'refunded', deposit_refunded_at: nowIso } : {}),
+            cancelled_at: nowIso,
+            cancelled_by: req.user.id,
+            cancel_reason: cancelReason
+          };
+          bookingUpdates.set(b.id, fields);
+          if (wasPaid) refundedBookingIds.push(b.id);
+          cancelledForNotify.push({ booking: { ...b, ...fields }, car: carsById.get(b.car_id) || null, reason: cancelReason });
+        }
+        if (bookingUpdates.size > 0) await db.bookings.applyUpdates(bookingUpdates);
+        if (refundedBookingIds.length > 0) {
+          await db.payments.updateForBookings(refundedBookingIds, {
+            status: 'refunded',
+            refunded_at: nowIso,
+            deposit_status: 'refunded',
+            deposit_refunded_at: nowIso
+          });
+        }
+      } else if (newStatus === 'approved') {
+        // Re-approving restores vehicles that were paused only because of an earlier rejection
+        for (const car of ownerCars) {
+          if (!car.archived && car.status === 'rented' && car.paused_by_rejection) {
+            carUpdates.set(car.id, { status: 'available', paused_by_rejection: false });
+          }
+        }
+      }
+
+      if (carUpdates.size > 0) await db.cars.applyUpdates(carUpdates);
+      return { user: found, updated: saved, cancelledForNotify };
     });
     if (!outcome) {
       return res.status(404).json({ success: false, message: 'Fleet owner account not found.' });
     }
-    const { user, updated } = outcome;
+    const { user, updated, cancelledForNotify } = outcome;
 
-    // The decision is saved; a notification that can't be stored must not turn it into an error
+    // The decision is saved; notifications that can't be stored must not turn it into an error
     try {
       await NotificationService.sendOwnerApplicationNotification({ user, status: newStatus, reason: cleanReason });
     } catch (err) {
       console.error('Owner review notification could not be stored:', err.message);
+    }
+    for (const { booking, car, reason: cancelReason } of cancelledForNotify) {
+      try {
+        const customer = await db.users.findById(booking.customer_id);
+        if (customer) await NotificationService.sendBookingCancellation({ user: customer, booking, car, reason: cancelReason });
+      } catch (err) {
+        console.error(`Owner-rejection cancellation notice for ${booking.id} could not be stored:`, err.message);
+      }
     }
 
     return res.json({

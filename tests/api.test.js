@@ -323,6 +323,9 @@ async function runTests() {
     const [pastCar, liveCar] = [carsList.body.cars[3], carsList.body.cars[4]];
     const pastTrip = await db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-6), end_date: karachiDay(-4), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
     const liveTrip = await db.bookings.create({ car_id: liveCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(1), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed' });
+    // The status refresh on the past trip's pickup day starts it; today's refresh starts the live one. (A booking whose
+    // whole period passes with no refresh at all is cancelled instead: see BUG-40.)
+    await BookingEngine.refreshStatuses(karachiDay(-6));
     await BookingEngine.refreshStatuses();
     const pastBeforeReturn = await db.bookings.findById(pastTrip.id);
     const tripsBeforeReturn = (await db.cars.findById(pastCar.id)).total_trips;
@@ -450,6 +453,7 @@ async function runTests() {
     const depositTrip = await db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-12), end_date: karachiDay(-10), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed', deposit_status: 'held' });
     await db.payments.create({ booking_id: depositTrip.id, amount: 3000, deposit_amount: 5000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-DEPOSIT-TEST' });
     const heldBefore = (await db.payments.findByBookingId(depositTrip.id))[0].deposit_status;
+    await BookingEngine.refreshStatuses(karachiDay(-12)); // the refresh on its pickup day starts the trip
     await BookingEngine.refreshStatuses();
     const heldDuringTrip = (await db.bookings.findById(depositTrip.id)).status === 'active' && (await db.bookings.findById(depositTrip.id)).deposit_status === 'held';
     await BookingEngine.recordReturn({ bookingId: depositTrip.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(-10) });
@@ -629,6 +633,7 @@ async function runTests() {
     const returnCar = (await request('POST', '/api/fleet/cars', { token: ownerToken, body: { ...carBody, title: 'Return Test Car', plate_number: 'TST-RET', daily_rate: 5000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25 } })).body.car;
     const overdueTrip = await db.bookings.create({ car_id: returnCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-5), end_date: karachiDay(-2), pickup_location: 'x', dropoff_location: 'x', days: 4, daily_rate: 5000, total_price: 20000, security_deposit: 20000, mileage_limit_km: 100, excess_km_rate: 25, status: 'confirmed', payment_status: 'paid', deposit_status: 'held' });
     await db.payments.create({ booking_id: overdueTrip.id, amount: 20000, deposit_amount: 20000, payment_method: 'card', account_or_card_last4: '4242', transaction_reference: 'TX-OVERDUE-TEST' });
+    await BookingEngine.refreshStatuses(karachiDay(-5)); // the refresh on its pickup day starts the trip
     await BookingEngine.refreshStatuses();
     const todayQuote = await availabilityFor(returnCar, 0, 0);
     const tomorrowQuote = await availabilityFor(returnCar, 1, 1);
@@ -909,6 +914,354 @@ async function runTests() {
       'BUG-33: a car saved without an image points at the placeholder file that exists'
     );
     await db.cars.update(bareCar.id, { archived: true });
+
+    // 21. Final local security & logic hardening (2026-11-25: BUG-34 to BUG-38, SEC-24 to SEC-28)
+    const { assertDataUnlocked } = require('../server/services/startupChecks');
+
+    // AWS-01 / BUG-37: failed multi-step transaction rolls back writes, and a rolled-back status refresh does not count as done
+    const usersCountBeforeRollback = (await db.users.list()).length;
+    try {
+      await db.withTransaction(async () => {
+        await db.users.create({ name: 'Ghost User', email: 'ghost@rollback.local', password_hash: 'x', phone: '+92 300 0000000' });
+        throw new Error('abort mid-transaction');
+      });
+    } catch (e) {
+      // expected
+    }
+    const rollbackCar = (await request('POST', '/api/fleet/cars', {
+      token: ownerToken,
+      body: { ...carBody, title: 'Handover Guard Car', plate_number: 'TST-HDV', daily_rate: 6000, security_deposit: 15000 }
+    })).body.car;
+    assert(
+      (await db.users.list()).length === usersCountBeforeRollback && !(await db.users.findByEmail('ghost@rollback.local')),
+      'AWS-01/BUG-37: an uncaught error mid-transaction rolls back earlier writes in that transaction'
+    );
+
+    // BUG-34: an overdue car never creates two simultaneous active trips; a waiting customer can cancel online while
+    // their dates are still live, and a held-back booking whose return date passes is cancelled & refunded (never charged late fees)
+    const handoverCar = rollbackCar;
+    const stuckOverdue = await db.bookings.create({
+      car_id: handoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-10), end_date: karachiDay(-8),
+      pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 6000, total_price: 18000, security_deposit: 15000,
+      status: 'active', payment_status: 'paid', deposit_status: 'held'
+    });
+    const expiredHeldBack = await db.bookings.create({
+      car_id: handoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-5), end_date: karachiDay(-3),
+      pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 6000, total_price: 18000, security_deposit: 15000,
+      status: 'confirmed', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: expiredHeldBack.id, amount: 18000, deposit_amount: 15000,
+      payment_method: 'jazzcash', account_or_card_last4: '9998', transaction_reference: 'JC-EXPIRED-HELD'
+    });
+    const nextCustomerBooking = await db.bookings.create({
+      car_id: handoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(0), end_date: karachiDay(2),
+      pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 6000, total_price: 18000, security_deposit: 15000,
+      status: 'confirmed', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: nextCustomerBooking.id, amount: 18000, deposit_amount: 15000,
+      payment_method: 'jazzcash', account_or_card_last4: '9999', transaction_reference: 'JC-DELAYED-TEST'
+    });
+    await BookingEngine.refreshStatuses();
+    const stillConfirmedWhileBlocked = (await db.bookings.findById(nextCustomerBooking.id)).status === 'confirmed';
+    const myBookingsDelayed = (await request('GET', '/api/bookings/my', { token: customerToken })).body.bookings.find(b => b.id === nextCustomerBooking.id);
+    const cancelDelayed = await request('POST', `/api/bookings/${nextCustomerBooking.id}/cancel`, { token: customerToken });
+    await BookingEngine.recordReturn({ bookingId: stuckOverdue.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(0) });
+    const expiredAfterReturn = await db.bookings.findById(expiredHeldBack.id);
+    const expiredPayAfterReturn = (await db.payments.findByBookingId(expiredHeldBack.id))[0];
+    const expiredCancelNotice = (await db.notifications.list({ user_id: 'usr_customer_01' })).some(n => n.body.includes(expiredHeldBack.id) && /refund/i.test(n.body));
+    assert(
+      stillConfirmedWhileBlocked &&
+      myBookingsDelayed && myBookingsDelayed.handover_delayed === true &&
+      cancelDelayed.status === 200 && cancelDelayed.body.booking.payment_status === 'refunded' &&
+      expiredAfterReturn.status === 'cancelled' && expiredAfterReturn.payment_status === 'refunded' &&
+      expiredAfterReturn.deposit_status === 'refunded' && !expiredAfterReturn.late_fee &&
+      expiredPayAfterReturn.status === 'refunded' && expiredPayAfterReturn.deposit_status === 'refunded' && expiredCancelNotice,
+      'BUG-34: held-back bookings do not double-start; live ones can cancel online, and expired ones auto-cancel with full refund and notice'
+    );
+
+    // BUG-39: a booking that waited for a late car starts as soon as the car is back, even after its pickup day.
+    // BUG-40: a booking whose dates all passed without a status refresh (server off) is never started as overdue.
+    const lateHandoverCar = (await request('POST', '/api/fleet/cars', {
+      token: ownerToken,
+      body: { ...carBody, title: 'Late Handover Car', plate_number: 'TST-LHO', daily_rate: 6000, security_deposit: 15000 }
+    })).body.car;
+    const lateRenter = await db.bookings.create({
+      car_id: lateHandoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-6), end_date: karachiDay(-2),
+      pickup_location: 'x', dropoff_location: 'x', days: 5, daily_rate: 6000, total_price: 30000, security_deposit: 15000,
+      status: 'active', payment_status: 'paid', deposit_status: 'held'
+    });
+    const waitingRenter = await db.bookings.create({
+      car_id: lateHandoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(5),
+      pickup_location: 'x', dropoff_location: 'x', days: 7, daily_rate: 6000, total_price: 42000, security_deposit: 15000,
+      status: 'confirmed', payment_status: 'paid', deposit_status: 'held'
+    });
+    await BookingEngine.refreshStatuses();
+    const waitedWhileCarOut = (await db.bookings.findById(waitingRenter.id)).status === 'confirmed';
+    await BookingEngine.recordReturn({ bookingId: lateRenter.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(0) });
+    await BookingEngine.refreshStatuses();
+    const startedAfterCarBack = await db.bookings.findById(waitingRenter.id);
+
+    const missedPeriodCar = (await request('POST', '/api/fleet/cars', {
+      token: ownerToken,
+      body: { ...carBody, title: 'Missed Period Car', plate_number: 'TST-MSP', daily_rate: 6000, security_deposit: 15000 }
+    })).body.car;
+    const missedPeriod = await db.bookings.create({
+      car_id: missedPeriodCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-5), end_date: karachiDay(-3),
+      pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 6000, total_price: 18000, security_deposit: 15000,
+      status: 'confirmed', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: missedPeriod.id, amount: 18000, deposit_amount: 15000,
+      payment_method: 'card', account_or_card_last4: '5555', transaction_reference: 'TX-MISSED-PERIOD'
+    });
+    await BookingEngine.refreshStatuses();
+    const missedAfter = await db.bookings.findById(missedPeriod.id);
+    const missedPayment = (await db.payments.findByBookingId(missedPeriod.id))[0];
+    assert(
+      waitedWhileCarOut &&
+      startedAfterCarBack.status === 'active' && !BookingEngine.isOverdue(startedAfterCarBack) &&
+      missedAfter.status === 'cancelled' && missedAfter.payment_status === 'refunded' &&
+      missedAfter.deposit_status === 'refunded' && missedPayment.status === 'refunded',
+      'BUG-39/BUG-40: a booking that waited for a late car starts once the car is back; a booking is never started after its return date'
+    );
+    // Leave these cars out of the later owner checks
+    await BookingEngine.recordReturn({ bookingId: waitingRenter.id, recordedBy: 'usr_owner_01', returnedOn: karachiDay(0) });
+    await db.cars.update(lateHandoverCar.id, { archived: true });
+    await db.cars.update(missedPeriodCar.id, { archived: true });
+
+    // BUG-35 & SEC-24: pausing a car still lets standing bookings start and return; rejecting an owner pauses their cars,
+    // cancels/refunds future bookings with notice, and blocks the suspended owner from recording returns (admins still can)
+    await request('PUT', `/api/fleet/cars/${handoverCar.id}`, { token: ownerToken, body: { status: 'maintenance' } });
+    const standingOnPaused = await db.bookings.create({
+      car_id: handoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(0), end_date: karachiDay(1),
+      pickup_location: 'x', dropoff_location: 'x', days: 2, daily_rate: 6000, total_price: 12000, security_deposit: 15000,
+      status: 'confirmed', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: standingOnPaused.id, amount: 12000, deposit_amount: 15000,
+      payment_method: 'card', account_or_card_last4: '3333', transaction_reference: 'TX-PAUSED-START'
+    });
+    await BookingEngine.refreshStatuses();
+    const startedOnPaused = (await db.bookings.findById(standingOnPaused.id)).status === 'active';
+    const returnedOnPaused = await request('POST', `/api/fleet/bookings/${standingOnPaused.id}/return`, {
+      token: ownerToken, body: { km_driven: 80, damage_charge: 0 }
+    });
+    await request('PUT', `/api/fleet/cars/${handoverCar.id}`, { token: ownerToken, body: { status: 'available' } });
+
+    const utilCarId = approvedCar.body.car.id;
+    const futureOnNewOwner = await db.bookings.create({
+      car_id: utilCarId, customer_id: 'usr_customer_01', start_date: karachiDay(15), end_date: karachiDay(17),
+      pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 6500, total_price: 19500, security_deposit: 15000,
+      status: 'confirmed', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: futureOnNewOwner.id, amount: 19500, deposit_amount: 15000,
+      payment_method: 'card', account_or_card_last4: '4444', transaction_reference: 'TX-OWNER-REJ-FUT'
+    });
+    const activeOnSuspendedOwner = await db.bookings.create({
+      car_id: utilCarId, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(1),
+      pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 6500, total_price: 19500, security_deposit: 15000,
+      status: 'active', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: activeOnSuspendedOwner.id, amount: 19500, deposit_amount: 15000,
+      payment_method: 'easypaisa', account_or_card_last4: '8888', transaction_reference: 'EP-SUSP-RET'
+    });
+    const suspendOwner = await request('POST', '/api/admin/owner-review', {
+      token: adminToken, body: { user_id: newOwner.body.user.id, action: 'reject', reason: 'Policy violation' }
+    });
+    const pausedAfterReject = (await db.cars.findById(utilCarId)).status === 'rented';
+    const futureAfterReject = await db.bookings.findById(futureOnNewOwner.id);
+    const futurePayAfterReject = (await db.payments.findByBookingId(futureOnNewOwner.id))[0];
+    const rejectCancelNotice = (await db.notifications.list({ user_id: 'usr_customer_01' })).some(n => n.body.includes(futureOnNewOwner.id) && /suspended/i.test(n.body));
+    const suspendedReturnAbuse = await request('POST', `/api/fleet/bookings/${activeOnSuspendedOwner.id}/return`, {
+      token: newOwner.body.token, body: { km_driven: 100, damage_charge: 2000000 }
+    });
+    const adminReturnForSuspended = await request('POST', `/api/fleet/bookings/${activeOnSuspendedOwner.id}/return`, {
+      token: adminToken, body: { km_driven: 100, damage_charge: 0 }
+    });
+    const reapproveOwner = await request('POST', '/api/admin/owner-review', {
+      token: adminToken, body: { user_id: newOwner.body.user.id, action: 'approve' }
+    });
+    const restoredAfterReapprove = (await db.cars.findById(utilCarId)).status === 'available';
+    assert(
+      startedOnPaused && returnedOnPaused.status === 200 &&
+      suspendOwner.status === 200 && pausedAfterReject &&
+      futureAfterReject.status === 'cancelled' && futureAfterReject.payment_status === 'refunded' &&
+      futurePayAfterReject.status === 'refunded' && rejectCancelNotice &&
+      suspendedReturnAbuse.status === 403 && (await db.bookings.findById(activeOnSuspendedOwner.id)).deposit_status === 'refunded' &&
+      adminReturnForSuspended.status === 200 && reapproveOwner.status === 200 && restoredAfterReapprove,
+      'BUG-35/SEC-24: paused cars keep standing trips working; rejecting an owner refunds future trips and blocks suspended owner returns (403)'
+    );
+
+    // SEC-26 & SEC-27: verified users cannot overwrite their KYC record; duplicate-CNIC approval is refused; direct KYC responses carry sandbox CSP
+    const kycFilesBeforeVerifiedAttempt = countKycFiles();
+    const verifiedOverwrite = await request('POST', '/api/kyc/upload', {
+      token: customerToken,
+      form: kycForm(PNG_1x1, { cnic: '42999-9999999-9', license: 'DL-FAKE-001' })
+    });
+    for (let i = 0; i < 20 && countKycFiles() !== kycFilesBeforeVerifiedAttempt; i++) await new Promise(r => setTimeout(r, 50));
+    await db.kyc.update(kycRetry.body.kyc.id, { cnic_number: '42101-1234567-1' }); // already verified on usr_customer_01
+    const dupCnicApprove = await request('POST', '/api/admin/kyc-review', {
+      token: adminToken, body: { kyc_id: kycRetry.body.kyc.id, action: 'approve' }
+    });
+    const sandboxDoc = await request('GET', `/api/kyc/document/${kycRetry.body.kyc.id}/front`, { token: adminToken });
+    assert(
+      verifiedOverwrite.status === 409 &&
+      (await db.users.findById('usr_customer_01')).kyc_status === 'verified' &&
+      (await db.kyc.findByUserId('usr_customer_01')).cnic_number === '42101-1234567-1' &&
+      countKycFiles() === kycFilesBeforeVerifiedAttempt &&
+      dupCnicApprove.status === 409 &&
+      (sandboxDoc.headers.get('content-security-policy') || '').includes('sandbox'),
+      'SEC-26/SEC-27: verified KYC records cannot be overwritten, duplicate-CNIC approval is refused (409), and direct KYC responses set sandbox CSP'
+    );
+
+    // BUG-38: block owner self-booking, cancelled idempotency replay, implausible km_driven, uncollected profit inflation, and >100% utilization
+    let selfBookErr = null;
+    try {
+      await BookingEngine.createBooking({
+        carId: handoverCar.id, customerId: 'usr_owner_01', startDate: karachiDay(120), endDate: karachiDay(121),
+        paymentMethod: 'card', accountLast4: '1111'
+      });
+    } catch (err) {
+      selfBookErr = err;
+    }
+    const cancelIdemBooking = await serviceBooking(handoverCar, 125, 126, { idempotencyKey: 'test-cancelled-idem-01' });
+    await request('POST', `/api/bookings/${cancelIdemBooking.booking.id}/cancel`, { token: customerToken });
+    let cancelledReplayErr = null;
+    try {
+      await serviceBooking(handoverCar, 125, 126, { idempotencyKey: 'test-cancelled-idem-01' });
+    } catch (err) {
+      cancelledReplayErr = err;
+    }
+    const activeForKm = await db.bookings.create({
+      car_id: handoverCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-1), end_date: karachiDay(0),
+      pickup_location: 'x', dropoff_location: 'x', days: 2, daily_rate: 6000, total_price: 12000, security_deposit: 15000,
+      mileage_limit_km: 150, excess_km_rate: 30, status: 'active', payment_status: 'paid', deposit_status: 'held'
+    });
+    await db.payments.create({
+      booking_id: activeForKm.id, amount: 12000, deposit_amount: 15000,
+      payment_method: 'card', account_or_card_last4: '7777', transaction_reference: 'TX-DAMAGE-CAP'
+    });
+    const absurdKm = await request('POST', `/api/fleet/bookings/${activeForKm.id}/return`, {
+      token: ownerToken, body: { km_driven: 50000, damage_charge: 0 }
+    });
+    const statsBeforeDamage = (await request('GET', '/api/fleet/analytics', { token: ownerToken })).body.analytics;
+    const hugeDamageReturn = await request('POST', `/api/fleet/bookings/${activeForKm.id}/return`, {
+      token: ownerToken, body: { km_driven: 200, damage_charge: 200000, notes: 'Major bumper damage' }
+    });
+    await db.bookings.create({
+      car_id: utilCarId, customer_id: 'usr_customer_01', start_date: karachiDay(-10), end_date: karachiDay(-1),
+      returned_on: karachiDay(-9), pickup_location: 'x', dropoff_location: 'x', days: 10, daily_rate: 6500, total_price: 65000,
+      security_deposit: 15000, status: 'completed', payment_status: 'paid', deposit_status: 'refunded'
+    });
+    await db.bookings.create({
+      car_id: utilCarId, customer_id: 'usr_customer_01', start_date: karachiDay(-10), end_date: karachiDay(-1),
+      returned_on: karachiDay(-1), pickup_location: 'x', dropoff_location: 'x', days: 10, daily_rate: 6500, total_price: 65000,
+      security_deposit: 15000, status: 'completed', payment_status: 'paid', deposit_status: 'refunded'
+    });
+    const statsAfterDamage = (await request('GET', '/api/fleet/analytics', { token: ownerToken })).body.analytics;
+    const singleCarUtil = (await request('GET', '/api/fleet/analytics', { token: newOwner.body.token })).body.analytics;
+    assert(
+      selfBookErr && selfBookErr.status === 400 && /own vehicle/.test(selfBookErr.message) &&
+      cancelledReplayErr && cancelledReplayErr.status === 422 &&
+      absurdKm.status === 400 && /cannot exceed/.test(absurdKm.body.message) &&
+      hugeDamageReturn.status === 200 &&
+      statsAfterDamage.extra_charges_pkr - statsBeforeDamage.extra_charges_pkr === 15000 &&
+      statsAfterDamage.outstanding_amount_due_pkr >= 185000 &&
+      // utilCarId has 11 unique occupied days in the 30-day window (-10..-1 from the two overlapping trips + today from activeOnSuspendedOwner)
+      singleCarUtil.fleet_utilization_percent <= 100 && singleCarUtil.fleet_utilization_percent === Math.round((11 / 30) * 100),
+      'BUG-38: blocks owner self-booking, cancelled key replay, implausible km, unpaid-debt profit inflation, and >100% utilization'
+    );
+
+    // SEC-28: cross-car photo URL & private IP URL rejected; owner booking detail hides customer card last4; archived car detail 404s
+    const crossCarPhoto = await request('PUT', `/api/fleet/cars/${handoverCar.id}`, {
+      token: ownerToken, body: { image_url: `/api/cars/${returnCar.id}/photo` }
+    });
+    const privateIpPhoto = await request('PUT', `/api/fleet/cars/${handoverCar.id}`, {
+      token: ownerToken, body: { image_url: 'https://127.0.0.1/internal.jpg' }
+    });
+    const ownerBookingView = await request('GET', `/api/bookings/${activeForKm.id}`, { token: ownerToken });
+    const customerBookingView = await request('GET', `/api/bookings/${activeForKm.id}`, { token: customerToken });
+    const archivedCarDetail = await request('GET', `/api/cars/${bareCar.id}`);
+    const publicCarDetail = await request('GET', `/api/cars/${handoverCar.id}`);
+    assert(
+      crossCarPhoto.status === 400 && privateIpPhoto.status === 400 &&
+      ownerBookingView.status === 200 && !('idempotency_key' in ownerBookingView.body.booking) &&
+      !('account_or_card_last4' in ownerBookingView.body.booking.payments[0]) &&
+      customerBookingView.body.booking.payments[0].account_or_card_last4 === '7777' &&
+      archivedCarDetail.status === 404 && publicCarDetail.status === 200 && !('photo_file' in publicCarDetail.body.car),
+      'SEC-28: cross-car/loopback image URLs rejected, owner view redacts payment last4, and archived/internal car fields are hidden'
+    );
+
+    // SEC-25 & BUG-36: two-tier lockout (5 per IP+email, 50 global per email across many IPs) + cross-host lock staleness expiry
+    app.set('trust proxy', 1);
+    let attackerLocked;
+    let realAdminAllowed;
+    let distributedSprayLocked;
+    try {
+      for (let i = 0; i < 5; i++) {
+        await request('POST', '/api/auth/login', {
+          headers: { 'X-Forwarded-For': '203.0.113.50' },
+          body: { email: 'admin@wayfare.pk', password: `attacker-wrong-${i}` }
+        });
+      }
+      attackerLocked = await request('POST', '/api/auth/login', {
+        headers: { 'X-Forwarded-For': '203.0.113.50' },
+        body: { email: 'admin@wayfare.pk', password: 'password123' }
+      });
+      realAdminAllowed = await request('POST', '/api/auth/login', {
+        headers: { 'X-Forwarded-For': '203.0.113.51' },
+        body: { email: 'admin@wayfare.pk', password: 'password123' }
+      });
+      // 50 failed attempts spread across 25 IPs (2 each) trigger the global per-account cap on attempt 51
+      for (let ipIdx = 0; ipIdx < 25; ipIdx++) {
+        const ip = `198.51.100.${10 + ipIdx}`;
+        await Promise.all([0, 1].map(k => request('POST', '/api/auth/login', {
+          headers: { 'X-Forwarded-For': ip },
+          body: { email: 'spray-target@wayfare.local', password: `spray-${ipIdx}-${k}` }
+        })));
+      }
+      distributedSprayLocked = await request('POST', '/api/auth/login', {
+        headers: { 'X-Forwarded-For': '198.51.100.250' },
+        body: { email: 'spray-target@wayfare.local', password: 'any-password' }
+      });
+    } finally {
+      app.set('trust proxy', false);
+    }
+
+    const seedLockDir = path.join(tempRoot, 'seed-lock-check');
+    fs.mkdirSync(seedLockDir, { recursive: true });
+    const testLockPath = path.join(seedLockDir, '.server.lock');
+    fs.writeFileSync(testLockPath, JSON.stringify({
+      pid: process.pid, hostname: 'other-container-host', started_at: new Date().toISOString(), updated_at: new Date().toISOString()
+    }));
+    let freshOtherHostBlocks = false;
+    try {
+      assertDataUnlocked(seedLockDir);
+    } catch (err) {
+      freshOtherHostBlocks = err.code === 'DATA_DIR_LOCKED';
+    }
+    const threeMinutesAgo = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+    fs.writeFileSync(testLockPath, JSON.stringify({
+      pid: 1, hostname: 'old-dhcp-or-container-host', started_at: threeMinutesAgo, updated_at: threeMinutesAgo
+    }));
+    let staleOtherHostAllowed = false;
+    try {
+      assertDataUnlocked(seedLockDir);
+      const releaseRecovered = acquireDataLock(seedLockDir);
+      staleOtherHostAllowed = JSON.parse(fs.readFileSync(testLockPath, 'utf-8')).pid === process.pid;
+      releaseRecovered();
+    } catch (err) {
+      staleOtherHostAllowed = false;
+    }
+    assert(
+      attackerLocked.status === 429 && realAdminAllowed.status === 200 && Boolean(realAdminAllowed.body.token) &&
+      distributedSprayLocked.status === 429 && freshOtherHostBlocks && staleOtherHostAllowed,
+      'SEC-25/BUG-36: 5 wrong logins lock that IP only while 50 across IPs lock the account; stale cross-host locks expire after 2 min'
+    );
 
     // 18. Isolation
     assert(fingerprintRealData() === realDataBefore, 'Real database files in server/db/data were not modified');

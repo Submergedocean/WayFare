@@ -141,27 +141,37 @@ router.post('/cars', requireApprovedOwner, async (req, res) => {
  */
 router.put('/cars/:id', requireApprovedOwner, async (req, res) => {
   try {
-    const car = await db.cars.findById(req.params.id);
-    if (!car || car.archived) {
+    const updates = validateCarUpdate(req.body, { carId: req.params.id });
+    // Manual status edits clear any automatic rejection-pause marker
+    if (updates.status) updates.paused_by_rejection = false;
+
+    // Read and update inside one transaction so concurrent photo uploads or car archival cannot race
+    const outcome = await db.withTransaction(async () => {
+      const car = await db.cars.findById(req.params.id);
+      if (!car || car.archived) return { error: 404 };
+      if (car.owner_id !== req.user.id && req.user.role !== 'admin') return { error: 403 };
+
+      const keepsUploadedPhoto = !updates.image_url || updates.image_url.startsWith(`/api/cars/${car.id}/photo`);
+      const writeFields = { ...updates };
+      const retiredPhoto = car.photo_file && !keepsUploadedPhoto ? car.photo_file : null;
+      if (retiredPhoto) writeFields.photo_file = null;
+
+      const updated = await db.cars.update(car.id, writeFields);
+      let upcomingBookings = 0;
+      if (writeFields.status && writeFields.status !== 'available') {
+        upcomingBookings = (await openBookingsFor(car.id)).length;
+      }
+      return { updated, retiredPhoto, upcomingBookings };
+    });
+
+    if (outcome.error === 404) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
-
-    if (car.owner_id !== req.user.id && req.user.role !== 'admin') {
+    if (outcome.error === 403) {
       return res.status(403).json({ success: false, message: 'Forbidden. You do not own this vehicle.' });
     }
-
-    const updates = validateCarUpdate(req.body);
-    // Switching to a photo URL (or the placeholder) retires the uploaded photo
-    const keepsUploadedPhoto = !updates.image_url || updates.image_url.startsWith(`/api/cars/${car.id}/photo`);
-    if (car.photo_file && !keepsUploadedPhoto) updates.photo_file = null;
-    const updated = await db.cars.update(car.id, updates);
-    if (car.photo_file && !keepsUploadedPhoto) removeCarPhoto(car.photo_file);
-
-    // Pausing a car stops new bookings but does not cancel existing ones; tell the owner how many still stand
-    let upcomingBookings = 0;
-    if (updates.status && updates.status !== 'available') {
-      upcomingBookings = (await openBookingsFor(car.id)).length;
-    }
+    if (outcome.retiredPhoto) removeCarPhoto(outcome.retiredPhoto);
+    const { updated, upcomingBookings } = outcome;
 
     return res.json({
       success: true,
@@ -241,12 +251,14 @@ router.delete('/cars/:id', requireApprovedOwner, async (req, res) => {
       const openBookings = await openBookingsFor(found.id);
       if (openBookings.length > 0) return { car: found, openCount: openBookings.length };
 
+      const retiredPhoto = found.photo_file || null;
       await db.cars.update(found.id, {
         archived: true,
         archived_at: new Date().toISOString(),
-        archived_by: req.user.id
+        archived_by: req.user.id,
+        ...(retiredPhoto ? { photo_file: null, image_url: '/assets/images/car-placeholder.svg' } : {})
       });
-      return { car: found, openCount: 0 };
+      return { car: found, openCount: 0, retiredPhoto };
     });
     if (outcome.error === 404) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
@@ -254,13 +266,14 @@ router.delete('/cars/:id', requireApprovedOwner, async (req, res) => {
     if (outcome.error === 403) {
       return res.status(403).json({ success: false, message: 'Forbidden. You do not own this vehicle.' });
     }
-    const { car, openCount } = outcome;
+    const { car, openCount, retiredPhoto } = outcome;
     if (openCount > 0) {
       return res.status(409).json({
         success: false,
         message: `This vehicle has ${openCount} upcoming or ongoing booking(s). Cancel them, or record the car's return, before removing it.`
       });
     }
+    if (retiredPhoto) removeCarPhoto(retiredPhoto);
 
     return res.json({ success: true, message: `${car.title} has been removed from the fleet.` });
   } catch (err) {
@@ -424,19 +437,38 @@ router.get('/analytics', async (req, res) => {
     const earned = allBookings.filter(b => b.status === 'completed' || b.status === 'active');
     const upcoming = allBookings.filter(b => b.status === 'confirmed');
     const totalRevenue = sumPrice(earned);
-    // Late days, extra kilometres and damage kept from deposits (or owed on top) when cars came back
-    const extraCharges = allBookings
-      .filter(b => b.status === 'completed')
-      .reduce((sum, b) => sum + (Number(b.deposit_deductions) || 0), 0);
+    // Realized return charges actually withheld from deposits (uncollected amount_due is tracked separately)
+    const completedBookings = allBookings.filter(b => b.status === 'completed');
+    const extraCharges = completedBookings.reduce((sum, b) => {
+      const withheld = b.deposit_withheld !== undefined
+        ? Number(b.deposit_withheld)
+        : Math.min(Number(b.security_deposit) || 0, Number(b.deposit_deductions) || 0);
+      return sum + (withheld || 0);
+    }, 0);
+    const outstandingDue = completedBookings.reduce((sum, b) => sum + (Number(b.amount_due) || 0), 0);
 
     const maintenanceLogs = (await db.maintenance.list()).filter(r => carIds.has(r.car_id));
     const totalMaintenanceExpense = maintenanceLogs.reduce((sum, r) => sum + Number(r.cost), 0);
 
-    // Utilization = share of car-days in the last 30 days covered by trips (current fleet only)
-    const currentIds = new Set(ownerCars.map(c => c.id));
-    const bookedDays = allBookings
-      .filter(b => currentIds.has(b.car_id) && ['confirmed', 'active', 'completed'].includes(b.status))
-      .reduce((sum, b) => sum + overlapDays(b.start_date, b.end_date, windowStart, today), 0);
+    // Utilization = deduplicated share of car-days in the last 30 days covered by trips (current fleet only).
+    // Uses actual returned_on for completed trips and includes overdue days up to today for active trips.
+    const occupiedByCar = new Map(ownerCars.map(c => [c.id, new Set()]));
+    for (const b of allBookings) {
+      const daysSet = occupiedByCar.get(b.car_id);
+      if (!daysSet || !['confirmed', 'active', 'completed'].includes(b.status)) continue;
+      const effectiveEnd = b.status === 'completed'
+        ? (b.returned_on || b.end_date)
+        : b.status === 'active' && today > b.end_date
+          ? today
+          : b.end_date;
+      const from = b.start_date > windowStart ? b.start_date : windowStart;
+      const to = effectiveEnd < today ? effectiveEnd : today;
+      for (let d = from; d <= to; d = addDays(d, 1)) {
+        daysSet.add(d);
+      }
+    }
+    let bookedDays = 0;
+    for (const daysSet of occupiedByCar.values()) bookedDays += daysSet.size;
     const capacity = ownerCars.length * UTILIZATION_WINDOW_DAYS;
 
     return res.json({
@@ -446,6 +478,7 @@ router.get('/analytics', async (req, res) => {
         total_revenue_pkr: totalRevenue,
         upcoming_revenue_pkr: sumPrice(upcoming),
         extra_charges_pkr: extraCharges,
+        outstanding_amount_due_pkr: outstandingDue,
         net_profit_pkr: totalRevenue + extraCharges - totalMaintenanceExpense,
         total_maintenance_expense_pkr: totalMaintenanceExpense,
         total_vehicles: ownerCars.length,

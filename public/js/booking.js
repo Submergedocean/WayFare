@@ -36,12 +36,13 @@ const BookingModule = {
 
     const car = this.currentCar;
     const user = AuthState.currentUser;
-    const canBook = user && (user.kyc_status === 'verified' || user.role === 'admin');
+    const isOwnCar = Boolean(user && car.owner_id === user.id);
+    const canBook = user && !isOwnCar && (user.kyc_status === 'verified' || user.role === 'admin');
     document.getElementById('booking-modal-title').textContent = `Reserve ${car.title}`;
 
     const summary = `
       <div class="booking-car-summary">
-        <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" data-car-photo>
+        <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" referrerpolicy="no-referrer" data-car-photo>
         <div>
           <div class="car-head">
             <h4>${escapeHTML(car.title)}</h4>
@@ -54,7 +55,9 @@ const BookingModule = {
 
     const body = document.getElementById('booking-modal-body');
     if (!canBook) {
-      body.innerHTML = summary + this.blockedNotice(user);
+      body.innerHTML = summary + (isOwnCar
+        ? `<div class="notice-banner"><strong>This is your own vehicle</strong><p>Fleet partners cannot book their own listings. Manage availability from the Owner hub instead.</p></div>`
+        : this.blockedNotice(user));
       body.querySelector('[data-action="sign-in"]')?.addEventListener('click', () => {
         Modal.close('booking-modal');
         AuthState.openAuthModal('login');
@@ -145,6 +148,8 @@ const BookingModule = {
     startInp.addEventListener('change', () => {
       endInp.min = startInp.value || karachiDate(0);
       endInp.max = isISODate(startInp.value) ? lastReturnDate(startInp.value) : '';
+      if (endInp.value && startInp.value && endInp.value < startInp.value) endInp.value = startInp.value;
+      if (endInp.value && endInp.max && endInp.value > endInp.max) endInp.value = endInp.max;
       this.onDatesChanged();
     });
     endInp.addEventListener('change', () => this.onDatesChanged());
@@ -344,7 +349,8 @@ const BookingModule = {
       const today = karachiDate(0);
       container.innerHTML = this.bookings.map(b => {
         const payment = (b.payments || [])[0];
-        const canCancel = (b.status === 'confirmed' || b.status === 'pending_payment') && b.start_date > today;
+        const canCancel = (b.status === 'confirmed' && (b.start_date > today || b.handover_delayed)) ||
+          (b.status === 'pending_payment' && b.start_date > today);
         const days = Number(b.days) || 0;
         // "Refunded" means the whole payment went back (a cancelled booking). After a completed trip only the
         // deposit goes back; the rental fee stays paid.
@@ -369,6 +375,7 @@ const BookingModule = {
               ${Number(b.amount_due) > 0 ? `<div class="charge-line"><span>Still to pay</span><span>${formatPKR(b.amount_due)}</span></div>` : ''}
             </div>
             ${b.overdue ? `<p class="booking-note overdue-note">The return date has passed. Please bring the car back to ${escapeHTML(shortHub(b.dropoff_location))}; each late day is charged at the daily rate from your deposit.</p>` : ''}
+            ${b.handover_delayed ? `<p class="booking-note overdue-note">This vehicle has not been returned from its previous trip or is temporarily unavailable. You can cancel online for a full refund.</p>` : ''}
             ${b.special_requests ? `<p class="booking-note">Requests: ${escapeHTML(b.special_requests)}</p>` : ''}
             <div class="booking-footer">
               <span class="muted">${payment ? `${escapeHTML(PAYMENT_LABELS[payment.payment_method] || payment.payment_method)} ···· ${escapeHTML(payment.account_or_card_last4)} · ` : ''}${escapeHTML(refunded ? 'Refunded' : b.payment_status === 'paid' ? 'Paid' : String(b.payment_status))}</span>

@@ -1,7 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { v4: uuidv4 } = require('uuid');
 const config = require('../config');
 
 // The JSON-file backend of the data layer. Every method here answers at once (synchronously); the rest of the app
@@ -18,6 +17,9 @@ if (!fs.existsSync(DATA_DIR)) {
 // (e.g. `npm run seed` while the server is running). Callers always get their own copy.
 const cache = new Map(); // name -> { mtimeMs, size, data }
 
+// Active transaction snapshot: collection name -> pre-transaction data array (or null if file didn't exist yet)
+let txSnapshot = null;
+
 function unreadableDataFile(name, reason) {
   const file = path.join(DATA_DIR, `${name}.json`);
   const err = new Error(`Data file ${file} is damaged (${reason}). Nothing was changed. Repair the file, or run "npm run seed" to reset to the demo data.`);
@@ -26,7 +28,8 @@ function unreadableDataFile(name, reason) {
   return err;
 }
 
-function readCollection(name) {
+// Returns the live cached array for internal read-only lookups; callers that return data outside must clone
+function peekCollection(name) {
   const file = path.join(DATA_DIR, `${name}.json`);
   let stat;
   try {
@@ -52,25 +55,49 @@ function readCollection(name) {
     entry = { mtimeMs: stat.mtimeMs, size: stat.size, data };
     cache.set(name, entry);
   }
-  return structuredClone(entry.data);
+  return entry.data;
+}
+
+function readCollection(name) {
+  return structuredClone(peekCollection(name));
 }
 
 // Helper to safely write a collection atomically
 function writeCollection(name, data) {
   const file = path.join(DATA_DIR, `${name}.json`);
-  const tmpFile = path.join(DATA_DIR, `${name}.tmp.${process.pid}.${Date.now()}`);
+  if (txSnapshot && !txSnapshot.has(name)) {
+    if (fs.existsSync(file)) {
+      const existing = cache.get(name);
+      txSnapshot.set(name, existing ? structuredClone(existing.data) : JSON.parse(fs.readFileSync(file, 'utf-8')));
+    } else {
+      txSnapshot.set(name, null);
+    }
+  }
+  const tmpFile = path.join(DATA_DIR, `${name}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`);
   fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf-8');
   fs.renameSync(tmpFile, file);
   const stat = fs.statSync(file);
   cache.set(name, { mtimeMs: stat.mtimeMs, size: stat.size, data: structuredClone(data) });
 }
 
-// Booking references like WF-7K2M9QXD: 8 characters from a 31-symbol alphabet (no 0/O/1/I/L), ~850 billion values
+// Collision-safe 64-bit random hex suffix (16 hex chars = ~1.8e19 space), plus explicit collision guard
+function newEntityId(prefix, existingList) {
+  const existingIds = new Set(existingList.map(item => item.id));
+  for (;;) {
+    const id = `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
+    if (!existingIds.has(id)) return id;
+  }
+}
+
+// Booking references like WF-7K2M9QXD: 8 unbiased characters from a 31-symbol alphabet (no 0/O/1/I/L), ~850B values
 const BOOKING_ID_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 function newBookingId(existingIds) {
   for (;;) {
-    const bytes = crypto.randomBytes(8);
-    const id = 'WF-' + Array.from(bytes, b => BOOKING_ID_ALPHABET[b % BOOKING_ID_ALPHABET.length]).join('');
+    let suffix = '';
+    for (let i = 0; i < 8; i++) {
+      suffix += BOOKING_ID_ALPHABET[crypto.randomInt(0, BOOKING_ID_ALPHABET.length)];
+    }
+    const id = `WF-${suffix}`;
     if (!existingIds.has(id)) return id;
   }
 }
@@ -79,6 +106,33 @@ function newBookingId(existingIds) {
 // Unified Repository Interface
 // ---------------------------------------------------------------------
 const db = {
+  _beginTransaction() {
+    txSnapshot = new Map();
+  },
+
+  _commitTransaction() {
+    txSnapshot = null;
+  },
+
+  _rollbackTransaction() {
+    const snap = txSnapshot;
+    txSnapshot = null;
+    if (!snap || snap.size === 0) return;
+    for (const [name, previousData] of snap.entries()) {
+      const file = path.join(DATA_DIR, `${name}.json`);
+      try {
+        if (previousData === null) {
+          fs.rmSync(file, { force: true });
+          cache.delete(name);
+        } else {
+          writeCollection(name, previousData);
+        }
+      } catch (err) {
+        console.error(`Transaction rollback failed for ${name}:`, err.message);
+      }
+    }
+  },
+
   // Empty every collection (used by the seed script so re-seeding never duplicates records)
   resetAll() {
     for (const name of COLLECTIONS) {
@@ -89,17 +143,18 @@ const db = {
   // --- USERS ---
   users: {
     findById(id) {
-      const users = readCollection('users');
-      return users.find(u => u.id === id) || null;
+      const found = peekCollection('users').find(u => u.id === id);
+      return found ? structuredClone(found) : null;
     },
     findByEmail(email) {
-      const users = readCollection('users');
-      return users.find(u => u.email.toLowerCase() === email.toLowerCase().trim()) || null;
+      const target = email.toLowerCase().trim();
+      const found = peekCollection('users').find(u => u.email.toLowerCase() === target);
+      return found ? structuredClone(found) : null;
     },
     create(userData) {
       const users = readCollection('users');
       const newUser = {
-        id: userData.id || `usr_${uuidv4().slice(0, 8)}`,
+        id: userData.id || newEntityId('usr', users),
         name: userData.name,
         email: userData.email.toLowerCase().trim(),
         password_hash: userData.password_hash,
@@ -140,7 +195,8 @@ const db = {
       writeCollection('revoked_tokens', list);
     },
     has(jti) {
-      return readCollection('revoked_tokens').some(t => t.jti === jti);
+      const now = Date.now();
+      return peekCollection('revoked_tokens').some(t => t.jti === jti && new Date(t.expires_at).getTime() > now);
     }
   },
 
@@ -185,13 +241,13 @@ const db = {
       return cars;
     },
     findById(id) {
-      const cars = readCollection('cars');
-      return cars.find(c => c.id === id) || null;
+      const found = peekCollection('cars').find(c => c.id === id);
+      return found ? structuredClone(found) : null;
     },
     create(carData) {
       const cars = readCollection('cars');
       const newCar = {
-        id: carData.id || `car_${uuidv4().slice(0, 8)}`,
+        id: carData.id || newEntityId('car', cars),
         owner_id: carData.owner_id,
         title: carData.title,
         make: carData.make,
@@ -273,8 +329,8 @@ const db = {
       return newBooking;
     },
     findById(id) {
-      const bookings = readCollection('bookings');
-      return bookings.find(b => b.id === id) || null;
+      const found = peekCollection('bookings').find(b => b.id === id);
+      return found ? structuredClone(found) : null;
     },
     list(filter = {}) {
       let list = readCollection('bookings');
@@ -309,7 +365,7 @@ const db = {
       // Archive or remove existing pending document if user resubmits
       const filtered = kycDocs.filter(k => k.user_id !== data.user_id);
       const newDoc = {
-        id: data.id || `kyc_${uuidv4().slice(0, 8)}`,
+        id: data.id || newEntityId('kyc', kycDocs),
         user_id: data.user_id,
         cnic_number: data.cnic_number,
         license_number: data.license_number,
@@ -327,12 +383,12 @@ const db = {
       return newDoc;
     },
     findByUserId(userId) {
-      const kycDocs = readCollection('kyc');
-      return kycDocs.find(k => k.user_id === userId) || null;
+      const found = peekCollection('kyc').find(k => k.user_id === userId);
+      return found ? structuredClone(found) : null;
     },
     findById(id) {
-      const kycDocs = readCollection('kyc');
-      return kycDocs.find(k => k.id === id) || null;
+      const found = peekCollection('kyc').find(k => k.id === id);
+      return found ? structuredClone(found) : null;
     },
     // Records holding this CNIC (stored as XXXXX-XXXXXXX-X), used to stop one identity verifying several accounts
     findByCnic(cnicNumber) {
@@ -359,7 +415,7 @@ const db = {
     create(data) {
       const payments = readCollection('payments');
       const newPayment = {
-        id: data.id || `pay_${uuidv4().slice(0, 8)}`,
+        id: data.id || newEntityId('pay', payments),
         booking_id: data.booking_id,
         amount: data.amount,
         deposit_amount: data.deposit_amount,
@@ -419,7 +475,7 @@ const db = {
     create(data) {
       const records = readCollection('maintenance');
       const newRecord = {
-        id: data.id || `maint_${uuidv4().slice(0, 8)}`,
+        id: data.id || newEntityId('maint', records),
         car_id: data.car_id,
         service_type: data.service_type,
         cost: parseFloat(data.cost),
@@ -442,7 +498,7 @@ const db = {
     create(data) {
       const notifications = readCollection('notifications');
       const newNotif = {
-        id: data.id || `notif_${uuidv4().slice(0, 8)}`,
+        id: data.id || newEntityId('notif', notifications),
         user_id: data.user_id,
         channel: data.channel || 'ses_email',
         recipient: data.recipient,

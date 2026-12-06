@@ -41,6 +41,14 @@ const passwordChangeLimiter = rateLimiter({
   message: 'Too many password change attempts. Please try again later.'
 });
 
+// Cap logout churn so repeated requests cannot bloat revoked_tokens storage
+const logoutLimiter = rateLimiter({
+  name: 'auth-logout',
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: 'Too many sign-out requests. Please try again later.'
+});
+
 // Seeded accounts behind the 1-click persona switcher (passwords never leave the server)
 const DEMO_PERSONAS = {
   customer: 'ahsan@wayfare.pk',
@@ -48,40 +56,64 @@ const DEMO_PERSONAS = {
   admin: 'admin@wayfare.pk'
 };
 
-// Per-account guard on top of the per-IP limit: after 5 wrong passwords for one email, that email is locked for
-// 15 minutes, whichever network the guesses come from. Unknown emails are counted the same way, so the lock
-// never reveals whether an account exists. (Counters live in this process, like the rate limiter.)
+// Two-tier brute-force guard on top of the per-IP rate limit:
+// 1) 5 wrong passwords from the same (IP, email) lock that IP out of that email for 15 minutes (stops single-IP
+//    guessing without letting one stranger lock the admin out from another network).
+// 2) 50 wrong passwords across ALL IPs for one email in 15 minutes lock that email globally (stops distributed
+//    multi-IP password spraying). Unknown emails are counted the same way so lockouts never reveal registered emails.
 const MAX_FAILED_LOGINS = 5;
+const MAX_FAILED_LOGINS_PER_ACCOUNT = 50;
 const FAILED_LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const failedLogins = new Map(); // email -> { count, resetTime }
+const MAX_FAILED_LOGIN_ENTRIES = 10000;
+const failedLogins = new Map();        // "ip|email" -> { count, resetTime }
+const accountFailedLogins = new Map(); // "email"    -> { count, resetTime }
 
-const loginKey = email => email.toLowerCase().trim();
+const clientIp = req => (req && (req.ip || (req.socket && req.socket.remoteAddress))) || 'unknown';
+const emailKey = email => email.toLowerCase().trim();
+const loginKey = (req, email) => `${clientIp(req)}|${emailKey(email)}`;
 
-function lockedOutSeconds(email) {
-  const record = failedLogins.get(loginKey(email));
+function remainingLockSeconds(map, key, threshold) {
+  const record = map.get(key);
   if (!record) return 0;
   if (Date.now() > record.resetTime) {
-    failedLogins.delete(loginKey(email));
+    map.delete(key);
     return 0;
   }
-  return record.count >= MAX_FAILED_LOGINS ? Math.ceil((record.resetTime - Date.now()) / 1000) : 0;
+  return record.count >= threshold ? Math.ceil((record.resetTime - Date.now()) / 1000) : 0;
 }
 
-function recordFailedLogin(email) {
-  if (email.length > 254) return; // not a real address; don't let junk fill the map
-  const key = loginKey(email);
-  const record = failedLogins.get(key);
+function incrementBucket(map, key) {
+  const record = map.get(key);
   if (!record || Date.now() > record.resetTime) {
-    failedLogins.set(key, { count: 1, resetTime: Date.now() + FAILED_LOGIN_WINDOW_MS });
+    if (!record && map.size >= MAX_FAILED_LOGIN_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+    map.set(key, { count: 1, resetTime: Date.now() + FAILED_LOGIN_WINDOW_MS });
   } else {
     record.count += 1;
   }
 }
 
+function lockedOutSeconds(req, email) {
+  if (email.length > 254) return 0;
+  const byIp = remainingLockSeconds(failedLogins, loginKey(req, email), MAX_FAILED_LOGINS);
+  const byAccount = remainingLockSeconds(accountFailedLogins, emailKey(email), MAX_FAILED_LOGINS_PER_ACCOUNT);
+  return Math.max(byIp, byAccount);
+}
+
+function recordFailedLogin(req, email) {
+  if (email.length > 254) return; // not a real address; don't let junk fill the maps
+  incrementBucket(failedLogins, loginKey(req, email));
+  incrementBucket(accountFailedLogins, emailKey(email));
+}
+
 setInterval(() => {
   const now = Date.now();
-  for (const [key, record] of failedLogins.entries()) {
-    if (now > record.resetTime) failedLogins.delete(key);
+  for (const map of [failedLogins, accountFailedLogins]) {
+    for (const [key, record] of map.entries()) {
+      if (now > record.resetTime) map.delete(key);
+    }
   }
 }, 5 * 60 * 1000).unref();
 
@@ -248,7 +280,7 @@ router.post('/login', loginLimiter, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email and password are required.' });
     }
 
-    const lockedFor = lockedOutSeconds(email);
+    const lockedFor = lockedOutSeconds(req, email);
     if (lockedFor > 0) {
       res.setHeader('Retry-After', lockedFor);
       return res.status(429).json({
@@ -262,10 +294,10 @@ router.post('/login', loginLimiter, async (req, res) => {
     const user = await db.users.findByEmail(email);
     const match = await bcrypt.compare(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
     if (!user || !match) {
-      recordFailedLogin(email);
+      recordFailedLogin(req, email);
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
-    failedLogins.delete(loginKey(email));
+    failedLogins.delete(loginKey(req, email));
 
     const token = signToken(user);
 
@@ -319,7 +351,7 @@ router.get('/me', authenticate, async (req, res) => {
  * POST /api/auth/logout
  * Ends this session on the server, so the token stops working even if it was copied.
  */
-router.post('/logout', authenticate, async (req, res) => {
+router.post('/logout', logoutLimiter, authenticate, async (req, res) => {
   if (req.auth.jti && req.auth.exp) {
     await db.revokedTokens.add(req.auth.jti, new Date(req.auth.exp * 1000).toISOString());
   }

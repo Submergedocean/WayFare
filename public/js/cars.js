@@ -26,6 +26,7 @@ const CarsModule = {
       end.min = start.value || karachiDate(0);
       end.max = isISODate(start.value) ? lastReturnDate(start.value) : '';
       if (end.value && start.value && end.value < start.value) end.value = start.value;
+      if (end.value && end.max && end.value > end.max) end.value = end.max;
     });
 
     document.getElementById('search-form').addEventListener('submit', (e) => {
@@ -146,7 +147,7 @@ const CarsModule = {
       return `
         <article class="car-card">
           <div class="car-photo">
-            <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" class="car-image" loading="lazy" data-car-photo>
+            <img src="${escapeHTML(safeImageURL(car.image_url))}" alt="" class="car-image" loading="lazy" referrerpolicy="no-referrer" data-car-photo>
           </div>
           <div class="car-body">
             <div class="car-head">

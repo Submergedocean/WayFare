@@ -10,6 +10,12 @@ const router = express.Router();
  * GET /api/cars
  * Query filters: category, transmission, max_price, location_area, search, start_date, end_date
  */
+// Strip internal persistence/archival fields before returning a vehicle to public callers
+function publicCar(car) {
+  const { photo_file, archived, archived_at, archived_by, paused_by_rejection, ...rest } = car;
+  return rest;
+}
+
 // Query values can arrive as arrays (?a=1&a=2); only plain strings are accepted
 const queryString = value => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined);
 
@@ -52,7 +58,7 @@ router.get('/', async (req, res) => {
     return res.json({
       success: true,
       count: cars.length,
-      cars
+      cars: cars.map(publicCar)
     });
   } catch (err) {
     console.error('Error fetching cars:', err);
@@ -66,7 +72,7 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const car = await db.cars.findById(req.params.id);
-    if (!car) {
+    if (!car || car.archived) {
       return res.status(404).json({ success: false, message: 'Car not found.' });
     }
 
@@ -76,7 +82,7 @@ router.get('/:id', async (req, res) => {
     return res.json({
       success: true,
       car: {
-        ...car,
+        ...publicCar(car),
         owner_name: owner ? owner.name : 'WayFare Verified Partner'
       }
     });
@@ -136,7 +142,7 @@ router.get('/:id/availability', async (req, res) => {
  */
 router.get('/:id/photo', async (req, res) => {
   const car = await db.cars.findById(req.params.id);
-  if (!car || !car.photo_file) {
+  if (!car || car.archived || !car.photo_file) {
     return res.status(404).json({ success: false, message: 'This car has no uploaded photo.' });
   }
   const fileName = path.basename(car.photo_file);

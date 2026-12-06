@@ -32,7 +32,7 @@ const kycStorage = multer.diskStorage({
 
 function fileFilter(req, file, cb) {
   const ext = path.extname(file.originalname).toLowerCase();
-  if (!ALLOWED_EXTENSIONS.includes(ext) || !ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+  if (!ALLOWED_EXTENSIONS.includes(ext) || !ALLOWED_MIME_TYPES.includes(file.mimetype) || CONTENT_TYPES[ext] !== file.mimetype) {
     const err = new Error('Invalid file type. Only JPG, PNG, WEBP, and PDF documents are permitted.');
     err.status = 400;
     return cb(err, false);
@@ -86,7 +86,13 @@ function removeUploadedFiles(files) {
 
 const uploadKYC = multer({
   storage: kycStorage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB max
+  limits: {
+    fileSize: 5 * 1024 * 1024, // 5 MB max per file
+    files: 3,
+    fields: 6,
+    fieldSize: 4096,
+    parts: 10
+  },
   fileFilter
 });
 
@@ -99,10 +105,16 @@ const uploadCarPhoto = multer({
     destination: (req, file, cb) => cb(null, carPhotoDir),
     filename: (req, file, cb) => cb(null, `car_${uuidv4()}${path.extname(file.originalname).toLowerCase()}`)
   }),
-  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+    files: 1,
+    fields: 2,
+    fieldSize: 1024,
+    parts: 4
+  },
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
-    if (!PHOTO_EXTENSIONS.includes(ext) || !PHOTO_MIME_TYPES.includes(file.mimetype)) {
+    if (!PHOTO_EXTENSIONS.includes(ext) || !PHOTO_MIME_TYPES.includes(file.mimetype) || CONTENT_TYPES[ext] !== file.mimetype) {
       const err = new Error('The photo must be a JPG, PNG or WEBP image.');
       err.status = 400;
       return cb(err, false);

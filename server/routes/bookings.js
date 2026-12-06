@@ -78,14 +78,16 @@ router.post('/', bookingLimiter, authenticate, requireVerifiedKYC, async (req, r
     });
 
     const payment = result.payment;
+    const { idempotency_key: _idemKey, ...publicBooking } = result.booking;
+    const { photo_file: _pf, archived: _arch, archived_at: _archAt, archived_by: _archBy, paused_by_rejection: _pbr, ...publicCar } = result.car || {};
     return res.status(result.replayed ? 200 : 201).json({
       success: true,
       message: result.replayed
         ? 'This booking was already confirmed.'
         : 'Booking confirmed. Payment recorded (simulated: no money was charged).',
       replayed: result.replayed,
-      booking: result.booking,
-      car: result.car,
+      booking: publicBooking,
+      car: result.car ? publicCar : null,
       breakdown: result.breakdown,
       payment: payment ? {
         id: payment.id,
@@ -124,7 +126,7 @@ router.get('/my', authenticate, async (req, res) => {
 
     // Attach car details to each booking
     const today = todayInKarachi();
-    const enriched = bookings.map(b => {
+    const enriched = bookings.map(({ idempotency_key, ...b }) => {
       const car = carsById.get(b.car_id);
       const payments = paymentsByBooking.get(b.id) || [];
       return {
@@ -137,7 +139,8 @@ router.get('/my', authenticate, async (req, res) => {
           location_area: car.location_area
         } : null,
         payments,
-        overdue: BookingEngine.isOverdue(b, today)
+        overdue: BookingEngine.isOverdue(b, today),
+        handover_delayed: b.status === 'confirmed' && b.start_date <= today
       };
     });
 
@@ -173,16 +176,27 @@ router.get('/:id', authenticate, async (req, res) => {
 
     const payments = await db.payments.findByBookingId(booking.id);
     const customer = await db.users.findById(booking.customer_id);
+    const { idempotency_key: _unusedIdem, ...safeBooking } = booking;
+    const safeCar = car ? (() => {
+      const { photo_file, archived, archived_at, archived_by, paused_by_rejection, ...rest } = car;
+      return rest;
+    })() : null;
+    // Fleet owners see payment method and reference, never the customer's card/wallet digits
+    const safePayments = (isCustomer || isAdmin)
+      ? payments
+      : payments.map(({ account_or_card_last4, ...p }) => p);
+    const today = todayInKarachi();
 
     return res.json({
       success: true,
       booking: {
-        ...booking,
+        ...safeBooking,
         customer_name: customer ? customer.name : 'Unknown',
         customer_phone: customer ? customer.phone : 'Unknown',
-        car,
-        payments,
-        overdue: BookingEngine.isOverdue(booking)
+        car: safeCar,
+        payments: safePayments,
+        overdue: BookingEngine.isOverdue(booking, today),
+        handover_delayed: booking.status === 'confirmed' && booking.start_date <= today
       }
     });
   } catch (err) {
@@ -201,6 +215,10 @@ router.post('/:id/cancel', authenticate, async (req, res) => {
 
     // Reading the booking and cancelling it are one transaction, so its status can't change in between
     const outcome = await db.withTransaction(async () => {
+      // Promote due 'confirmed' trips first; a trip that stays 'confirmed' on/after pickup day is delayed because
+      // the car is unavailable (e.g. overdue from a prior renter or in maintenance), so the customer may still cancel
+      await BookingEngine.refreshStatuses();
+
       const booking = await db.bookings.findById(req.params.id);
       if (!booking) return { status: 404, message: 'Booking not found.' };
 
@@ -212,8 +230,8 @@ router.post('/:id/cancel', authenticate, async (req, res) => {
         return { status: 400, message: `Cannot cancel a booking with status '${booking.status}'.` };
       }
 
-      // Once the pickup day has arrived (or the trip is active) only an admin can cancel
-      const tripStarted = booking.status === 'active' || booking.start_date <= todayInKarachi();
+      // Once the trip has genuinely started ('active'), only an admin can cancel
+      const tripStarted = booking.status === 'active';
       if (tripStarted && !isAdmin) {
         return {
           status: 400,

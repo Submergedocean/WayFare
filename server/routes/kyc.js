@@ -83,11 +83,22 @@ router.post(
 
       // The CNIC check and the save are one transaction, so two accounts can't claim the same CNIC at once
       const saved = await db.withTransaction(async () => {
+        const currentUser = await db.users.findById(req.user.id);
+        if (!currentUser) {
+          return { error: 401, message: 'Your session has ended. Please sign in again.' };
+        }
+        // Once verified, an account cannot overwrite its government ID record or erase verified document scans
+        if (currentUser.kyc_status === 'verified') {
+          return { error: 409, message: 'Your identity is already verified and cannot be overwritten.' };
+        }
+
         // One identity, one account: refuse a CNIC that another account is using (pending or verified).
         // A record that was rejected does not block the real holder from verifying later.
         const takenByAnother = (await db.kyc.findByCnic(cleanCNIC))
           .some(k => k.user_id !== req.user.id && (k.status === 'pending' || k.status === 'verified'));
-        if (takenByAnother) return null;
+        if (takenByAnother) {
+          return { error: 409, message: 'This CNIC is already registered to another WayFare account. If this is your CNIC, contact WayFare support.' };
+        }
 
         const previous = await db.kyc.findByUserId(req.user.id);
 
@@ -108,13 +119,13 @@ router.post(
         });
         return { kycRecord, previous };
       });
-      if (!saved) {
-        return reject(409, 'This CNIC is already registered to another WayFare account. If this is your CNIC, contact WayFare support.');
+      if (saved.error) {
+        return reject(saved.error, saved.message);
       }
       const { kycRecord, previous } = saved;
 
-      // Re-submission replaces the old record, so its files are no longer needed
-      if (previous) {
+      // Re-submission of a pending/rejected record replaces the old unverified files
+      if (previous && previous.status !== 'verified') {
         removeStoredKycFiles(previous);
       }
 
@@ -201,8 +212,9 @@ router.get('/document/:docId/:fileType', authenticate, async (req, res) => {
       return res.status(404).json({ success: false, message: 'Physical file not found on server.' });
     }
 
-    // Private identity document: never cache, always display inline with the type derived from the verified extension
+    // Private identity document: never cache, isolate in a strict sandbox so uploaded PDFs cannot execute scripts/forms
     const ext = path.extname(filePath).toLowerCase();
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Content-Type', CONTENT_TYPES[ext] || 'application/octet-stream');

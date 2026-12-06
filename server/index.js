@@ -142,9 +142,14 @@ async function start(port = config.port, host = config.host) {
     throw err;
   });
 
+  const statusInterval = setInterval(() => {
+    BookingEngine.refreshStatuses().catch(err => console.error('Scheduled booking status refresh failed:', err));
+  }, 60 * 1000).unref();
+
   // Ctrl+C, `npm run dev` restarts and service managers: finish open requests, then exit (which releases the data lock)
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.once(signal, () => {
+      clearInterval(statusInterval);
       server.close(() => process.exit(0));
       setTimeout(() => process.exit(0), 3000).unref();
     });
