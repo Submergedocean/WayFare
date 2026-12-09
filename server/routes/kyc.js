@@ -1,9 +1,9 @@
 const express = require('express');
 const path = require('path');
-const fs = require('fs');
 const db = require('../db');
 const { authenticate, requireRole } = require('../middleware/auth');
-const { uploadKYC, kycDir, CONTENT_TYPES, hasValidSignature, removeUploadedFiles } = require('../middleware/upload');
+const { uploadKYC, CONTENT_TYPES, hasValidSignature, removeUploadedFiles } = require('../middleware/upload');
+const storage = require('../services/fileStorage');
 const rateLimiter = require('../middleware/rateLimiter');
 
 const router = express.Router();
@@ -21,9 +21,7 @@ const isSampleFile = name => typeof name === 'string' && name.startsWith('/uploa
 function removeStoredKycFiles(record) {
   for (const name of [record.cnic_front_path, record.cnic_back_path, record.license_path]) {
     if (!name || isSampleFile(name)) continue;
-    fs.rm(path.join(kycDir, path.basename(name)), { force: true }, err => {
-      if (err) console.error('Failed to remove superseded KYC file:', err.message);
-    });
+    storage.remove('kyc', name);
   }
 }
 
@@ -81,6 +79,19 @@ router.post(
         return reject(400, 'One or more files are not genuine JPG, PNG, WEBP or PDF documents.');
       }
 
+      // Move the checked files to permanent storage (S3 in the cloud) before recording them.
+      // Done outside the transaction: uploading is slow and nothing else should wait for it.
+      const docs = [frontFile, backFile, licFile];
+      try {
+        await Promise.all(docs.map(f => storage.save('kyc', f, CONTENT_TYPES[path.extname(f.filename).toLowerCase()])));
+      } catch (err) {
+        console.error('KYC storage error:', err.message);
+        removeUploadedFiles(req.files);
+        for (const f of docs) storage.remove('kyc', f.filename);
+        return res.status(502).json({ success: false, message: 'Your documents could not be stored. Please try again.' });
+      }
+      const discardStored = () => { for (const f of docs) storage.remove('kyc', f.filename); };
+
       // The CNIC check and the save are one transaction, so two accounts can't claim the same CNIC at once
       const saved = await db.withTransaction(async () => {
         const currentUser = await db.users.findById(req.user.id);
@@ -120,6 +131,7 @@ router.post(
         return { kycRecord, previous };
       });
       if (saved.error) {
+        discardStored();
         return reject(saved.error, saved.message);
       }
       const { kycRecord, previous } = saved;
@@ -143,6 +155,7 @@ router.post(
     } catch (err) {
       console.error('KYC upload error:', err);
       removeUploadedFiles(req.files);
+      for (const f of Object.values(req.files || {}).flat()) storage.remove('kyc', f.filename);
       return res.status(500).json({ success: false, message: 'Failed to process document upload.' });
     }
   }
@@ -207,19 +220,14 @@ router.get('/document/:docId/:fileType', authenticate, async (req, res) => {
       });
     }
 
-    const filePath = path.join(kycDir, path.basename(targetFilename));
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ success: false, message: 'Physical file not found on server.' });
-    }
-
     // Private identity document: never cache, isolate in a strict sandbox so uploaded PDFs cannot execute scripts/forms
-    const ext = path.extname(filePath).toLowerCase();
+    const ext = path.extname(targetFilename).toLowerCase();
     res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('Content-Type', CONTENT_TYPES[ext] || 'application/octet-stream');
     res.setHeader('Content-Disposition', `inline; filename="kyc-${fileType}${ext}"`);
-    return res.sendFile(filePath);
+    return storage.send(res, 'kyc', targetFilename, 'Document file not found in storage.');
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Error retrieving document.' });
   }

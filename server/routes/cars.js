@@ -2,7 +2,8 @@ const express = require('express');
 const path = require('path');
 const db = require('../db');
 const BookingEngine = require('../services/bookingEngine');
-const { carPhotoDir, CONTENT_TYPES } = require('../middleware/upload');
+const { CONTENT_TYPES } = require('../middleware/upload');
+const storage = require('../services/fileStorage');
 
 const router = express.Router();
 
@@ -153,9 +154,7 @@ router.get('/:id/photo', async (req, res) => {
   res.setHeader('Content-Type', type);
   // Each upload gets a new ?v= URL, so a cached copy is never stale
   res.setHeader('Cache-Control', 'public, max-age=604800');
-  return res.sendFile(path.join(carPhotoDir, fileName), err => {
-    if (err && !res.headersSent) res.status(404).json({ success: false, message: 'Photo file is missing.' });
-  });
+  return storage.send(res, 'cars', fileName, 'Photo file is missing.');
 });
 
 module.exports = router;

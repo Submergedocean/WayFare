@@ -83,7 +83,7 @@ module.exports = {
 
   // AWS Configuration (for Cloud migration)
   aws: {
-    region: process.env.AWS_REGION || 'ap-southeast-1',
+    region: process.env.AWS_REGION || 'ap-south-1',
     s3Bucket: process.env.AWS_S3_BUCKET_NAME || 'wayfare-documents-karachi',
     bedrockModel: process.env.AWS_BEDROCK_MODEL_ID || 'anthropic.claude-3-haiku-20240307-v1:0',
     sesSender: process.env.AWS_SES_SENDER_EMAIL || 'no-reply@wayfare.pk'

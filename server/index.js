@@ -126,6 +126,7 @@ async function start(port = config.port, host = config.host) {
     console.log(`🔌 Reachable from: ${host === '0.0.0.0' ? 'any device on this network' : 'this computer only'} (HOST=${host})`);
     console.log(`📍 Mode: ${config.usePostgres ? 'PostgreSQL (RDS)' : 'Local File Persistence'}`);
     console.log(`🤖 AI Fleet Assistant: ${config.aiDriver}`);
+    console.log(`🗄️  File storage: ${config.storageDriver === 's3' ? `S3 (${config.aws.s3Bucket})` : 'local disk'}`);
     console.log(`📬 Notifications: ${config.notificationDriver}`);
     console.log(`🎭 Demo persona switcher: ${config.demoMode ? 'ENABLED' : 'disabled'}`);
     console.log('========================================================');
