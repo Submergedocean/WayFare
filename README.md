@@ -90,6 +90,24 @@ How the data stays correct:
 
 ---
 
+## Email notifications (Amazon SES)
+
+Every notification (booking confirmed, ID review result, car returned and deposit settled, fleet partner decision, booking cancelled by the platform) is saved in the database first, so it always appears in the user's notification bell and the admin log. `NOTIFICATION_DRIVER` decides whether emails also leave the server:
+
+| Setting | What it does | Local default |
+|---|---|---|
+| `NOTIFICATION_DRIVER` | `mock`: notifications are stored only, nothing is sent (the tests use this). `aws_ses`: email notifications are also sent to the recipient's inbox through Amazon SES | `mock` |
+| `AWS_SES_SENDER_EMAIL` | The "From" address. It must be a verified identity in SES | `notifications@wayfare.pk` |
+| `AWS_REGION` | Region of the SES account | `ap-south-1` |
+
+- Code: `server/services/notificationService.js` sends with `@aws-sdk/client-sesv2` (`SendEmailCommand`, plain text: the notification title is the subject, its text the body).
+- No AWS keys in the code or `.env`: on EC2 the SDK uses the server's IAM role, which needs `ses:SendEmail`.
+- Sending is best effort. It runs after the database transaction has committed and the request does not wait for it; if SES refuses or is slow, one line is logged (`[AWS SES] Could not email ...`) and the booking, review or return still succeeds.
+- SES starts in sandbox mode: it only delivers to verified email addresses. The demo accounts use `@wayfare.pk` addresses, which cannot receive mail, so to see a real email register a customer with a verified Gmail address and book a car.
+- SMS alerts (`sns_sms`) are stored only; they are not sent.
+
+---
+
 ## Demo accounts
 
 With `DEMO_MODE` on, use the **Try as** bar at the top to switch instantly. You can also sign in normally:
@@ -163,7 +181,7 @@ A light, minimal look inspired by Karachi's motorway signs: the search is a gree
 ## Known limitations (by design for the local version)
 
 - **Payments are simulated.** No gateway is called and no money moves; deposit refunds and amounts still owed are recorded, not paid. Only the last 4 digits are stored.
-- **Emails and SMS are not sent.** They are stored and visible in the user's notification bell and the admin's log.
+- **SMS are not sent, and emails only with `NOTIFICATION_DRIVER=aws_ses`** (see [Email notifications](#email-notifications-amazon-ses)). Every notification is stored and visible in the user's notification bell and the admin's log.
 - **The assistant is rule-based** (no LLM). Amazon Bedrock is planned for the cloud phase.
 - **Data lives in JSON files by default** (`server/db/data`), which is right for one local server. Set `USE_POSTGRES=true` to keep it in PostgreSQL / Amazon RDS instead (see [Database](#database-postgresql--amazon-rds)).
 - Car photos in the demo data are stock images (one shows the built-in placeholder); owners can upload a photo of the actual car.

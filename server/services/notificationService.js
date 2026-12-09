@@ -1,6 +1,50 @@
 const config = require('../config');
 const db = require('../db');
 
+// ---------------------------------------------------------------------
+// How email notifications go out:
+//   NOTIFICATION_DRIVER=mock     (default) every notification is saved in the database only: the user sees it in the
+//                                notification bell and admins in the log. Nothing leaves the server.
+//   NOTIFICATION_DRIVER=aws_ses  email notifications (channel 'ses_email') are ALSO sent to the recipient's inbox
+//                                through Amazon SES, from AWS_SES_SENDER_EMAIL.
+// The database record always comes first, so the bell and the admin log work whether or not the email arrives.
+// Sending is best effort: a failed or slow email never fails the booking, review or return that triggered it.
+// ---------------------------------------------------------------------
+const useSes = config.notificationDriver === 'aws_ses';
+
+let SES = null;
+let ses = null;
+if (useSes) {
+  SES = require('@aws-sdk/client-sesv2');
+  // No keys in the code or .env: on EC2 the SDK picks up the server's IAM role automatically
+  ses = new SES.SESv2Client({ region: config.aws.region });
+}
+
+// Emails a saved 'ses_email' notification (its title becomes the subject, its body the plain-text message).
+// It runs after the surrounding transaction commits (db.onCommit; at once when there is none), so a slow network call
+// never holds the database, and the request does not wait for it. A failure is logged in one line, nothing more.
+function deliverEmail(record) {
+  if (!useSes || !record || record.channel !== 'ses_email' || !record.recipient) return;
+  db.onCommit(() => {
+    try {
+      ses.send(new SES.SendEmailCommand({
+        FromEmailAddress: config.aws.sesSender,
+        Destination: { ToAddresses: [record.recipient] },
+        Content: {
+          Simple: {
+            Subject: { Data: record.title, Charset: 'UTF-8' },
+            Body: { Text: { Data: record.body, Charset: 'UTF-8' } }
+          }
+        }
+      }))
+        .then(() => console.log(`[AWS SES] Emailed "${record.title}" to ${record.recipient}`))
+        .catch(err => console.error(`[AWS SES] Could not email ${record.recipient} ("${record.title}"): ${err.name}: ${err.message}`));
+    } catch (err) {
+      console.error(`[AWS SES] Could not email ${record.recipient} ("${record.title}"): ${err.message}`);
+    }
+  });
+}
+
 class NotificationService {
   /**
    * Dispatches booking confirmation email via AWS SES (or local mock logger)
@@ -27,9 +71,8 @@ Thank you for choosing WayFare!`;
       body
     });
 
-    if (config.notificationDriver === 'aws_ses') {
-      // In AWS production, invoke SES client
-      console.log(`[AWS SES LIVE] Sending email to ${user.email} via SES`);
+    if (useSes) {
+      deliverEmail(record);
     } else {
       console.log(`[AWS SES Mock] Sent confirmation email to ${user.email} for booking ${booking.id}`);
     }
@@ -68,13 +111,15 @@ Thank you for choosing WayFare!`;
       ? `Hello ${user.name}, your government CNIC and Driving License verification has been APPROVED. You can now book any car seamlessly on WayFare!`
       : `Hello ${user.name}, your KYC documents could not be verified. Reason: ${reason || 'Document unreadable or invalid'}. Please re-upload your valid CNIC front, back and driving license.`;
 
-    return await db.notifications.create({
+    const record = await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
       title,
       body
     });
+    deliverEmail(record);
+    return record;
   }
 
   /**
@@ -91,13 +136,15 @@ Thank you for choosing WayFare!`;
       : `Your full deposit of ${rs(booking.security_deposit)} has been refunded.`);
     if (booking.amount_due > 0) lines.push(`Amount still due: ${rs(booking.amount_due)}. WayFare will contact you.`);
 
-    return await db.notifications.create({
+    const record = await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
       title: `WayFare: car returned, deposit settled (${booking.id})`,
       body: lines.join('\n')
     });
+    deliverEmail(record);
+    return record;
   }
 
   /**
@@ -105,7 +152,7 @@ Thank you for choosing WayFare!`;
    */
   static async sendOwnerApplicationNotification({ user, status, reason }) {
     const approved = status === 'approved';
-    return await db.notifications.create({
+    const record = await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
@@ -114,6 +161,8 @@ Thank you for choosing WayFare!`;
         ? `Hello ${user.name}, your fleet partner account has been APPROVED. You can now list vehicles on WayFare.`
         : `Hello ${user.name}, your fleet partner application was not approved. Reason: ${reason || 'Not specified'}.`
     });
+    deliverEmail(record);
+    return record;
   }
 
   /**
@@ -122,13 +171,15 @@ Thank you for choosing WayFare!`;
   static async sendBookingCancellation({ user, booking, car, reason }) {
     const rs = n => `Rs ${Number(n || 0).toLocaleString('en-US')}`;
     const carLabel = car ? `${car.title} (${car.plate_number})` : booking.car_id;
-    return await db.notifications.create({
+    const record = await db.notifications.create({
       user_id: user.id,
       channel: 'ses_email',
       recipient: user.email,
       title: `WayFare Booking Cancelled & Refunded: ${booking.id}`,
       body: `Hello ${user.name}, your booking ${booking.id} for ${carLabel} (${booking.start_date} to ${booking.end_date}) had to be cancelled: ${reason} Your rental payment (${rs(booking.total_price)}) and security deposit (${rs(booking.security_deposit)}) have been marked for full refund.`
     });
+    deliverEmail(record);
+    return record;
   }
 }
 
