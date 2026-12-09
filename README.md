@@ -60,6 +60,36 @@ Copy `.env.example` to `.env` (the app also works without a `.env` file in devel
 
 ---
 
+## Database (PostgreSQL / Amazon RDS)
+
+WayFare can keep its data in two places, chosen by one setting in `.env`. The routes and frontend are the same either way: both stores have the same methods and return records of the same shape (`server/db/index.js` picks the store).
+
+| Setting | What it does | Local default |
+|---|---|---|
+| `USE_POSTGRES` | `true`: data lives in PostgreSQL at `DATABASE_URL` (a local PostgreSQL, or Amazon RDS in the cloud). `false`: data lives in the JSON files in `server/db/data`, which stays as the fallback | `false` |
+| `DATABASE_URL` | Where PostgreSQL is: `postgresql://USER:PASSWORD@HOST:5432/DATABASE_NAME`. Special characters in the password must be URL-encoded (`@` is `%40`); `node -e "console.log(encodeURIComponent('the-password'))"` prints the safe form | `postgresql://postgres:postgres@localhost:5432/wayfare_db` |
+| `DATABASE_SSL` | Encrypts the database connection. Empty means automatic: on for `*.rds.amazonaws.com` addresses (RDS requires it), off for a local PostgreSQL | empty |
+| `DATABASE_POOL_MAX` | Most database connections the app keeps open and reuses | `10` |
+| `TEST_DATABASE_URL` | A separate, empty database for `npm run test:pg`. It is wiped on every run, so never point it at the real one | none |
+
+Commands (they read `DATABASE_URL` from `.env`, so they work the same on Windows, macOS and an EC2 server, without installing the `psql` tool):
+
+- `npm run db:migrate` creates the tables from `server/db/schema.sql`: 8 tables, their foreign keys, indexes and rules. It is safe to run again: it only adds what is missing.
+- `npm run seed` with `USE_POSTGRES=true` fills PostgreSQL with the demo data (it creates the tables first if needed, and deletes everything else).
+- `npm run db:import-json` copies the existing JSON data from `server/db/data` into PostgreSQL instead. It copies parents before children (users, cars, kyc, bookings, payments, maintenance, notifications, revoked_tokens) in one transaction, so if any record fails nothing is copied. It refuses a database that already has data; `npm run db:import-json -- --force` empties it first.
+- `npm run test:pg` runs the automated checks against `TEST_DATABASE_URL`. The two checks that damage JSON files on purpose are skipped there.
+
+First run on your own computer: install PostgreSQL, create two empty databases (`wayfare_db` and `wayfare_test`, e.g. in pgAdmin), set `USE_POSTGRES=true`, `DATABASE_URL` and `TEST_DATABASE_URL` in `.env`, then `npm run db:migrate`, `npm run seed` and `npm start`. The start-up banner shows `Mode: PostgreSQL`.
+
+In the cloud the database is Amazon RDS for PostgreSQL 17 in ap-south-1 (Mumbai). Its security group lets only the EC2 app server reach port 5432, so the commands above are run on the EC2 server.
+
+How the data stays correct:
+- **Transactions.** Steps that check and then write (is the car free? then save the booking and payment) run inside `db.withTransaction`: one connection runs `BEGIN`, every query in between, then `COMMIT`, or `ROLLBACK` if anything fails, so a booking is never half-saved.
+- **No double bookings.** The app checks availability inside that transaction, and the `bookings` table has an exclusion constraint that refuses two open bookings for the same car on overlapping dates, even if a request got past the app.
+- **No SQL injection.** Every value goes into the SQL as a `$1, $2, ...` parameter, never as text pasted into the query.
+
+---
+
 ## Demo accounts
 
 With `DEMO_MODE` on, use the **Try as** bar at the top to switch instantly. You can also sign in normally:
@@ -135,7 +165,7 @@ A light, minimal look inspired by Karachi's motorway signs: the search is a gree
 - **Payments are simulated.** No gateway is called and no money moves; deposit refunds and amounts still owed are recorded, not paid. Only the last 4 digits are stored.
 - **Emails and SMS are not sent.** They are stored and visible in the user's notification bell and the admin's log.
 - **The assistant is rule-based** (no LLM). Amazon Bedrock is planned for the cloud phase.
-- **Data lives in JSON files** (`server/db/data`), which is right for one local server. PostgreSQL / Amazon RDS is planned for the cloud phase, and `USE_POSTGRES` does nothing yet.
+- **Data lives in JSON files by default** (`server/db/data`), which is right for one local server. Set `USE_POSTGRES=true` to keep it in PostgreSQL / Amazon RDS instead (see [Database](#database-postgresql--amazon-rds)).
 - Car photos in the demo data are stock images (one shows the built-in placeholder); owners can upload a photo of the actual car.
 - No forgotten-password reset or email confirmation yet: both need real email (cloud phase).
 
@@ -151,8 +181,11 @@ WayFare/
 │   ├── db/
 │   │   ├── index.js          # Data layer: async methods and db.withTransaction over the store
 │   │   ├── json-store.js     # JSON-file data store (cached, atomic writes)
+│   │   ├── postgres-store.js # PostgreSQL / Amazon RDS data store (USE_POSTGRES=true)
+│   │   ├── schema.sql        # PostgreSQL tables, foreign keys, indexes and rules (npm run db:migrate)
+│   │   ├── migrate.js        # Applies schema.sql (npm run db:migrate)
+│   │   ├── migrate-json-to-pg.js # Copies the JSON data into PostgreSQL (npm run db:import-json)
 │   │   ├── seed.js           # Resets to demo data (npm run seed)
-│   │   ├── schema.sql        # Draft PostgreSQL schema for the cloud phase
 │   │   └── data/             # Local data files
 │   ├── middleware/           # Auth/roles, uploads, rate limits, error handler
 │   ├── routes/               # auth, cars, bookings, kyc, fleet, admin, ai, notifications
