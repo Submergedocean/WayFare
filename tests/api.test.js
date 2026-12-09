@@ -9,6 +9,25 @@ const crypto = require('crypto');
 const REAL_DATA_DIR = path.join(__dirname, '..', 'server', 'db', 'data');
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wayfare-test-'));
 
+// `npm test` uses the JSON store; `npm run test:pg` runs the same checks against PostgreSQL.
+// PostgreSQL mode uses TEST_DATABASE_URL, a separate database that is wiped on every run (never the real one).
+const PG_MODE = process.argv.includes('--pg');
+require('dotenv').config();
+if (PG_MODE) {
+  const testUrl = process.env.TEST_DATABASE_URL;
+  if (!testUrl) {
+    console.error('❌ npm run test:pg needs TEST_DATABASE_URL in .env (a separate test database; it is wiped on every run).');
+    process.exit(1);
+  }
+  if (process.env.DATABASE_URL && testUrl === process.env.DATABASE_URL) {
+    console.error('❌ TEST_DATABASE_URL must not be the same database as DATABASE_URL: the tests wipe it.');
+    process.exit(1);
+  }
+  process.env.DATABASE_URL = testUrl;
+}
+// Set explicitly so a USE_POSTGRES=true in .env can never point plain `npm test` at a real database
+process.env.USE_POSTGRES = PG_MODE ? 'true' : 'false';
+
 // Must be set before any server module is loaded, because config is read at require time
 process.env.NODE_ENV = 'test';
 process.env.DATA_DIR = path.join(tempRoot, 'data');
@@ -78,6 +97,7 @@ async function runTests() {
   console.log('========================================================');
   console.log('🧪 Starting WayFare Automated Test Suite');
   console.log(`   Isolated test data: ${tempRoot}`);
+  console.log(`   Data store: ${PG_MODE ? 'PostgreSQL (TEST_DATABASE_URL)' : 'JSON files'}`);
   console.log('========================================================');
 
   const realDataBefore = fingerprintRealData();
@@ -430,24 +450,29 @@ async function runTests() {
       'BUG-19: a paused car cannot be booked even by a direct API call; pausing reports the bookings that still stand'
     );
 
-    // BUG-20: a damaged data file stops requests instead of being overwritten as if it were empty
-    const maintenanceFile = path.join(process.env.DATA_DIR, 'maintenance.json');
-    const maintenanceBackup = fs.readFileSync(maintenanceFile, 'utf-8');
-    const damaged = maintenanceBackup.slice(0, -15);
-    fs.writeFileSync(maintenanceFile, damaged);
-    const realConsoleError = console.error;
-    console.error = quiet; // the two expected 500s below would otherwise print stack traces
-    const readDamaged = await request('GET', '/api/fleet/maintenance', { token: ownerToken });
-    const writeDamaged = await request('POST', '/api/fleet/maintenance', { token: ownerToken, body: { car_id: limitCar.id, service_type: 'Oil change', cost: 5000, service_date: karachiDay(-1) } });
-    console.error = realConsoleError;
-    const untouched = fs.readFileSync(maintenanceFile, 'utf-8') === damaged;
-    fs.writeFileSync(maintenanceFile, maintenanceBackup);
-    const readRepaired = await request('GET', '/api/fleet/maintenance', { token: ownerToken });
-    assert(
-      readDamaged.status === 500 && writeDamaged.status === 500 && untouched &&
-      readRepaired.status === 200 && readRepaired.body.records.length === JSON.parse(maintenanceBackup).length,
-      'BUG-20: a damaged data file returns an error and is left untouched (no silent wipe); it works again once repaired'
-    );
+    // BUG-20: a damaged data file stops requests (JSON files only: PostgreSQL has no data files to damage)
+    const realConsoleError = console.error; // used again by later checks
+    if (PG_MODE) {
+      console.log('  - SKIP (PostgreSQL): BUG-20 damaged JSON data file');
+    } else {
+      // BUG-20: a damaged data file stops requests instead of being overwritten as if it were empty
+      const maintenanceFile = path.join(process.env.DATA_DIR, 'maintenance.json');
+      const maintenanceBackup = fs.readFileSync(maintenanceFile, 'utf-8');
+      const damaged = maintenanceBackup.slice(0, -15);
+      fs.writeFileSync(maintenanceFile, damaged);
+      console.error = quiet; // the two expected 500s below would otherwise print stack traces
+      const readDamaged = await request('GET', '/api/fleet/maintenance', { token: ownerToken });
+      const writeDamaged = await request('POST', '/api/fleet/maintenance', { token: ownerToken, body: { car_id: limitCar.id, service_type: 'Oil change', cost: 5000, service_date: karachiDay(-1) } });
+      console.error = realConsoleError;
+      const untouched = fs.readFileSync(maintenanceFile, 'utf-8') === damaged;
+      fs.writeFileSync(maintenanceFile, maintenanceBackup);
+      const readRepaired = await request('GET', '/api/fleet/maintenance', { token: ownerToken });
+      assert(
+        readDamaged.status === 500 && writeDamaged.status === 500 && untouched &&
+        readRepaired.status === 200 && readRepaired.body.records.length === JSON.parse(maintenanceBackup).length,
+        'BUG-20: a damaged data file returns an error and is left untouched (no silent wipe); it works again once repaired'
+      );
+    }
 
     // BUG-21: the deposit is recorded as held, then refunded when the car is returned or the booking is cancelled
     const depositTrip = await db.bookings.create({ car_id: pastCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(-12), end_date: karachiDay(-10), pickup_location: 'x', dropoff_location: 'x', days: 3, daily_rate: 1000, total_price: 3000, security_deposit: 5000, status: 'confirmed', deposit_status: 'held' });
@@ -593,7 +618,7 @@ async function runTests() {
     );
 
     // BUG-25: a booking left waiting for payment (server stopped mid-booking) stops blocking the car after 15 minutes
-    const stuck = await db.bookings.create({ car_id: engineCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(220), end_date: karachiDay(221), days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'pending_payment', payment_status: 'pending' });
+    const stuck = await db.bookings.create({ car_id: engineCar.id, customer_id: 'usr_customer_01', start_date: karachiDay(220), end_date: karachiDay(221), pickup_location: 'x', dropoff_location: 'x', days: 2, daily_rate: 1000, total_price: 2000, security_deposit: 5000, status: 'pending_payment', payment_status: 'pending' });
     const blockedWhilePending = !(await BookingEngine.isCarAvailable(engineCar.id, karachiDay(220), karachiDay(221))).available;
     await db.bookings.update(stuck.id, { created_at: new Date(Date.now() - BookingEngine.PENDING_PAYMENT_TIMEOUT_MS - 60000).toISOString() });
     await BookingEngine.refreshStatuses();
@@ -834,18 +859,23 @@ async function runTests() {
       'AWS-01: two sign-ups with the same email at the same moment create one account (201 and 409)'
     );
 
-    const usersFile = path.join(process.env.DATA_DIR, 'users.json');
-    const usersBackup = fs.readFileSync(usersFile, 'utf-8');
-    fs.writeFileSync(usersFile, usersBackup.slice(0, -15));
-    console.error = quiet; // the expected 500 below would otherwise print a stack trace
-    const meWhileDataDown = await request('GET', '/api/auth/me', { token: adminToken });
-    console.error = realConsoleError;
-    fs.writeFileSync(usersFile, usersBackup);
-    const meAfterRepair = await request('GET', '/api/auth/me', { token: adminToken });
-    assert(
-      meWhileDataDown.status === 500 && meWhileDataDown.body.message === 'Internal server error.' && meAfterRepair.status === 200,
-      'AWS-01: when the data layer fails, a signed-in request gets a server error (500), not "forged token", and works again afterwards'
-    );
+    // Breaks the users JSON file on purpose, so this check applies to the JSON store only
+    if (PG_MODE) {
+      console.log('  - SKIP (PostgreSQL): AWS-01 damaged users JSON file');
+    } else {
+      const usersFile = path.join(process.env.DATA_DIR, 'users.json');
+      const usersBackup = fs.readFileSync(usersFile, 'utf-8');
+      fs.writeFileSync(usersFile, usersBackup.slice(0, -15));
+      console.error = quiet; // the expected 500 below would otherwise print a stack trace
+      const meWhileDataDown = await request('GET', '/api/auth/me', { token: adminToken });
+      console.error = realConsoleError;
+      fs.writeFileSync(usersFile, usersBackup);
+      const meAfterRepair = await request('GET', '/api/auth/me', { token: adminToken });
+      assert(
+        meWhileDataDown.status === 500 && meWhileDataDown.body.message === 'Internal server error.' && meAfterRepair.status === 200,
+        'AWS-01: when the data layer fails, a signed-in request gets a server error (500), not "forged token", and works again afterwards'
+      );
+    }
 
     // 20. Gemini cross-check, 2026-11-19: BUG-29 to BUG-33
     // BUG-29: a KYC or owner decision whose notification can't be stored is still saved and reported as done
@@ -907,7 +937,7 @@ async function runTests() {
     );
 
     // BUG-33: a car saved without an image gets the placeholder that ships with the app
-    const bareCar = await db.cars.create({ owner_id: 'usr_owner_01', title: 'Bare Car', make: 'Test', model: 'Bare', plate_number: 'TST-BARE' });
+    const bareCar = await db.cars.create({ owner_id: 'usr_owner_01', title: 'Bare Car', make: 'Test', model: 'Bare', year: 2020, daily_rate: 5000, plate_number: 'TST-BARE' });
     assert(
       bareCar.image_url === '/assets/images/car-placeholder.svg' &&
       fs.existsSync(path.join(__dirname, '..', 'public', bareCar.image_url)),

@@ -7,7 +7,10 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "seed": "node server/db/seed.js",
-    "test": "node tests/api.test.js"
+    "db:migrate": "node server/db/migrate.js",
+    "db:import-json": "node server/db/migrate-json-to-pg.js",
+    "test": "node tests/api.test.js",
+    "test:pg": "node tests/api.test.js --pg"
   },
   "keywords": [
     "car-rental",

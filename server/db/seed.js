@@ -28,7 +28,10 @@ async function seedDatabase({ log = console.log } = {}) {
     throw new Error('Refusing to seed while NODE_ENV=production: it deletes all data and creates demo accounts with a publicly known password. Set ALLOW_PRODUCTION_SEED=true only if you really mean it.');
   }
 
-  log('--- Seeding WayFare Database ---');
+  log(`--- Seeding WayFare Database (${db.backend === 'postgres' ? 'PostgreSQL' : 'JSON files'}) ---`);
+
+  // PostgreSQL: make sure the tables exist first (schema.sql is safe to re-run)
+  if (db.backend === 'postgres') await require('./migrate').runSchema({ log });
 
   await db.resetAll();
   const removedFiles = clearUploadedFiles();
@@ -397,6 +400,7 @@ if (require.main === module) {
   Promise.resolve()
     .then(() => assertDataUnlocked(config.dataDir))
     .then(() => seedDatabase())
+    .then(() => db.close()) // PostgreSQL: close the connections so the script can finish
     .catch(err => {
       console.error('Seeding error:', err.message || err);
       process.exit(1);
